@@ -1,0 +1,31 @@
+# Python / 构建产物
+__pycache__/
+*.py[cod]
+*.spec
+build/
+yt2bili/build/
+yt2bili/tmp_test/
+*.egg-info/
+
+# 运行时生成的本机数据（配置、Cookie、日志、永久记录、搜索结果、待补传字幕队列）
+data/
+yt2bili/data/
+dist/data/
+downloads/
+dist/downloads/
+*_startup.log
+last_search.json
+history.db
+history.csv
+config.json
+pending_subtitles.json
+yt2bili.log*
+cookies.txt
+
+# 编辑器 / 工具
+.workbuddy/
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+Desktop.ini
