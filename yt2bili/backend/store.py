@@ -41,26 +41,41 @@ class HistoryStore:
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     ts TEXT, action TEXT, status TEXT, video_id TEXT,
                     title TEXT, url TEXT, local_path TEXT, bvid TEXT, detail TEXT,
-                    channel TEXT DEFAULT ''
+                    channel TEXT DEFAULT '', meta TEXT DEFAULT ''
                 )
             """)
-            # 旧库迁移：补充 channel 列（原始 YouTube 频道）
+            # 旧库迁移：补充 channel / meta 列
+            # channel = 原始 YouTube 频道；meta = 本次操作的附加设置（如上传投稿设置 JSON）
             cols = [r[1] for r in conn.execute("PRAGMA table_info(history)").fetchall()]
             if "channel" not in cols:
                 conn.execute("ALTER TABLE history ADD COLUMN channel TEXT DEFAULT ''")
+            if "meta" not in cols:
+                conn.execute("ALTER TABLE history ADD COLUMN meta TEXT DEFAULT ''")
             conn.commit()
 
     def add(self, action, status, video_id="", title="", url="",
-            local_path="", bvid="", detail="", channel=""):
+            local_path="", bvid="", detail="", channel="", meta=""):
+        """新增一条永久记录，返回新记录自增 id。
+
+        meta: 可选；dict 或 JSON 字符串，保存本次操作的附加设置（如上传投稿设置），
+              仅写入 SQLite（CSV 保持原 10 列，方便 Excel 打开）。
+        """
         ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        row = (ts, action, status, video_id, title, url, local_path, bvid, detail, channel)
+        base_row = (ts, action, status, video_id, title, url, local_path, bvid, detail, channel)
+        if isinstance(meta, str):
+            meta_text = meta
+        elif meta:
+            meta_text = json.dumps(meta, ensure_ascii=False)
+        else:
+            meta_text = ""
         with self._lock:
             with sqlite3.connect(self.db_path) as conn:
-                conn.execute("""
-                    INSERT INTO history (ts,action,status,video_id,title,url,local_path,bvid,detail,channel)
-                    VALUES (?,?,?,?,?,?,?,?,?,?)
-                """, row)
+                cur = conn.execute("""
+                    INSERT INTO history (ts,action,status,video_id,title,url,local_path,bvid,detail,channel,meta)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?)
+                """, base_row + (meta_text,))
                 conn.commit()
+                rec_id = cur.lastrowid
             new_file = not os.path.isfile(self.csv_path)
             header_ok = False
             if not new_file:
@@ -75,8 +90,8 @@ class HistoryStore:
             else:
                 with open(self.csv_path, "a", newline="", encoding="utf-8-sig") as f:
                     w = csv.writer(f)
-                    w.writerow(row)
-        return ts
+                    w.writerow(base_row)
+        return rec_id
 
     def query(self, limit=500):
         with sqlite3.connect(self.db_path) as conn:
@@ -87,10 +102,13 @@ class HistoryStore:
             return cur.fetchall()
 
     def query_with_id(self, limit=500):
-        """返回带数据库 id 的记录，供界面删除用。"""
+        """返回带数据库 id 的记录，供界面删除/右键重试使用。
+
+        每行: (id, ts, action, status, video_id, title, url, local_path, bvid, detail, channel, meta)
+        """
         with sqlite3.connect(self.db_path) as conn:
             cur = conn.execute("""
-                SELECT id,ts,action,status,video_id,title,url,local_path,bvid,detail,channel
+                SELECT id,ts,action,status,video_id,title,url,local_path,bvid,detail,channel,meta
                 FROM history ORDER BY id DESC LIMIT ?
             """, (limit,))
             return cur.fetchall()
@@ -244,6 +262,7 @@ class ConfigStore:
         "upload_subtitle": "true",
         "no_proxy": "false",
         "cookie_enabled": "true",
+        "download_retries": "5",
     }
 
     def __init__(self, directory=None):

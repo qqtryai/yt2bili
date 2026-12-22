@@ -12,16 +12,16 @@ import webbrowser
 import importlib.metadata
 from datetime import datetime, timedelta
 
-from PySide6.QtCore import Qt, QTime, QDateTime, QTimer
+from PySide6.QtCore import Qt, QTime, QDateTime, QTimer, QEvent
 from PySide6.QtWidgets import (
     QMainWindow, QWidget, QTabWidget, QVBoxLayout, QHBoxLayout, QFormLayout,
     QGridLayout, QGroupBox, QLabel, QLineEdit, QPushButton, QSpinBox,
     QCheckBox, QTableWidget, QTableWidgetItem, QHeaderView, QComboBox,
     QProgressBar, QTextEdit, QFileDialog, QAbstractItemView,
     QDateTimeEdit, QSplitter, QScrollArea, QFrame, QToolButton, QMenu,
-    QApplication, QSizePolicy, QSystemTrayIcon, QStyle,
+    QApplication, QSizePolicy, QSystemTrayIcon, QStyle, QDialog,
 )
-from PySide6.QtGui import QAction, QFont, QColor, QPalette, QIcon
+from PySide6.QtGui import QAction, QFont, QColor, QPalette, QIcon, QBrush
 
 from ..backend.paths import app_dir, data_dir, vendor_ffmpeg, vendor_js_runtime, app_icon_path
 from ..backend.store import HistoryStore, ConfigStore
@@ -32,6 +32,7 @@ from ..backend.youtube_client import (
 from ..backend.subtitle import find_srt_for_video, detect_subtitle_lan, SUBTITLE_LAN_DOCS
 from .workers import (SearchWorker, DownloadWorker, VerifyWorker, UploadWorker,
                       ProbeWorker, SubtitleUploadWorker, PendingSubtitleBatchWorker)
+from .toast import ToastManager
 
 # 下载设置「清晰度」的基础预设（未查询过清晰度/未单独选择的视频使用；默认最高画质）
 COARSE_QUALITIES = [
@@ -212,6 +213,68 @@ def collect_about_rows():
     return rows
 
 
+class DownloadQueueDialog(QDialog):
+    """非模态「下载队列」窗口：实时显示当前/最近一次批量下载每项的状态与进度。"""
+
+    STATE_COLORS = {
+        "等待中": "#888888",
+        "下载中": "#2B6CB0",
+        "成功": "#1E8449",
+        "失败": "#C0392B",
+    }
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("下载队列")
+        self.setModal(False)
+        self.resize(900, 360)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(10, 10, 10, 10)
+        lay.setSpacing(6)
+        self.lbl_summary = QLabel("暂无下载任务")
+        lay.addWidget(self.lbl_summary)
+        self.tbl = QTableWidget(0, 6)
+        self.tbl.setHorizontalHeaderLabels(["序号", "标题", "状态", "进度", "画质/格式", "说明"])
+        make_header_resizable(self.tbl, [46, 280, 66, 56, 110, 320])
+        self.tbl.verticalHeader().setVisible(False)
+        self.tbl.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.tbl.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.tbl.setAlternatingRowColors(True)
+        lay.addWidget(self.tbl, 1)
+        hint = QLabel("队列实时更新（等待中 / 下载中 / 成功 / 失败）；清晰度、字幕、保存目录、代理沿用"
+                      "「① 搜索与下载」当前设置。关闭本窗口不影响下载。")
+        hint.setStyleSheet("color:#888; font-size:11px;")
+        hint.setWordWrap(True)
+        lay.addWidget(hint)
+
+    def set_queue(self, queue):
+        queue = list(queue or [])
+        counts = {"等待中": 0, "下载中": 0, "成功": 0, "失败": 0}
+        for q in queue:
+            st = q.get("state") or "等待中"
+            counts[st] = counts.get(st, 0) + 1
+        if queue:
+            self.lbl_summary.setText(
+                "共 %d 个任务：等待中 %d · 下载中 %d · 成功 %d · 失败 %d" % (
+                    len(queue), counts.get("等待中", 0), counts.get("下载中", 0),
+                    counts.get("成功", 0), counts.get("失败", 0)))
+        else:
+            self.lbl_summary.setText("暂无下载任务")
+        self.tbl.setRowCount(len(queue))
+        for i, q in enumerate(queue):
+            st = q.get("state") or "等待中"
+            color = QColor(self.STATE_COLORS.get(st, "#888888"))
+            title = str(q.get("title") or q.get("id") or "")
+            self.tbl.setItem(i, 0, make_cell(str(q.get("seq", i + 1))))
+            self.tbl.setItem(i, 1, make_cell(title, "完整标题：\n" + title))
+            self.tbl.setItem(i, 2, make_cell(st, "下载状态：%s" % st, color))
+            pct = int(q.get("progress") or 0)
+            self.tbl.setItem(i, 3, make_cell("%d%%" % pct, "当前视频下载进度：%d%%" % pct, color))
+            self.tbl.setItem(i, 4, make_cell(str(q.get("format_desc") or "—")))
+            detail = str(q.get("detail") or "")
+            self.tbl.setItem(i, 5, make_cell(detail, detail))
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -242,6 +305,12 @@ class MainWindow(QMainWindow):
         self._pending_tasks = []          # 待稿件审核通过后自动补传的字幕任务
         self._pending_polling = False
         self._pending_timer = None
+        self._toasts = ToastManager()     # 右下角桌面通知（不依赖系统通知设置）
+        self._download_queue = []         # 当前/最近一次下载队列快照
+        self._queue_dialog = None
+        self._download_batch_total = 0
+        self._history_view_rows = []      # 历史表格当前显示行（已按筛选）
+        self._upload_meta = {}            # 本次投稿设置（失败时写入永久记录，供右键重传）
 
         self._build_ui()
         self._init_tray()
@@ -459,6 +528,27 @@ class MainWindow(QMainWindow):
         self.btn_download.setObjectName("primary")
         self.btn_download.clicked.connect(self.do_download)
         d.addWidget(self.btn_download, 0, 4)
+        self.btn_queue = QPushButton("查看下载队列")
+        self.btn_queue.setToolTip("打开非模态窗口，实时查看本次/最近一次批量下载的队列：\n"
+                                  "每项的等待 / 下载中 / 成功 / 失败状态、进度、画质与说明。")
+        self.btn_queue.clicked.connect(self.show_download_queue)
+        d.addWidget(self.btn_queue, 0, 5)
+        retry_box = QHBoxLayout()
+        retry_box.setContentsMargins(0, 0, 0, 0)
+        retry_box.setSpacing(4)
+        lbl_retry = QLabel("中断重试:")
+        lbl_retry.setToolTip("网络中断/超时/SSL 错误时的自动重试总次数（默认 5 次，可设 1~10 次）；\n"
+                             "重试会复用已下载的 .part 文件继续断点续传。")
+        retry_box.addWidget(lbl_retry)
+        self.sp_retries = QSpinBox()
+        self.sp_retries.setRange(1, 10)
+        self.sp_retries.setValue(5)
+        self.sp_retries.setSuffix(" 次")
+        self.sp_retries.setMaximumWidth(78)
+        self.sp_retries.setToolTip("下载因网络中断/超时/SSL 错误失败时，自动重试的总尝试次数（默认 5 次，最多 10 次）。\n"
+                                   "已有的 .part 分片文件会在重试时继续续传。")
+        retry_box.addWidget(self.sp_retries)
+        d.addLayout(retry_box, 1, 5)
         self.prog_download = QProgressBar()
         self.prog_download.setValue(0)
         d.addWidget(self.prog_download, 1, 0, 1, 4)
@@ -782,6 +872,8 @@ class MainWindow(QMainWindow):
         self.tbl_history.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.tbl_history.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.tbl_history.setAlternatingRowColors(True)
+        self.tbl_history.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.tbl_history.customContextMenuRequested.connect(self.show_history_context_menu)
         h.addWidget(self.tbl_history)
         hbtns = QHBoxLayout()
         btn_refresh = QPushButton("刷新记录")
@@ -797,7 +889,7 @@ class MainWindow(QMainWindow):
         btn_export = QPushButton("导出 CSV...")
         btn_export.clicked.connect(self.export_csv)
         hbtns.addWidget(btn_export)
-        hbtns.addWidget(QLabel("记录文件: data/history.db 与 data/history.csv（选中行可删除，CSV 自动同步）"))
+        hbtns.addWidget(QLabel("记录文件: data/history.db 与 data/history.csv（选中行可删除，失败记录右键可重新下载/重新上传，CSV 自动同步）"))
         hbtns.addStretch()
         h.addLayout(hbtns)
         lay.addWidget(g_hist, 1)
@@ -950,6 +1042,10 @@ class MainWindow(QMainWindow):
         self.chk_subtitle.setChecked(str(c.get("upload_subtitle", "true")).lower() not in ("0", "false", "no"))
         self.cb_line.setCurrentText(c.get("upload_line", "AUTO"))
         try:
+            self.sp_retries.setValue(max(1, min(10, int(c.get("download_retries", 5) or 5))))
+        except Exception:
+            self.sp_retries.setValue(5)
+        try:
             tid = int(c.get("tid", 171))
             idx = self.cb_tid.findData(tid)
             if idx >= 0:
@@ -971,9 +1067,25 @@ class MainWindow(QMainWindow):
             "upload_line": self.cb_line.currentText(),
             "tid": str(self.cb_tid.currentData() or 171),
             "no_proxy": "true" if self.chk_no_proxy.isChecked() else "false",
+            "download_retries": str(self.sp_retries.value()),
         }
         self.cfg_store.save(cfg)
         self.cfg = cfg
+
+    def changeEvent(self, event):
+        """系统浅色/深色主题切换时刷新搜索结果的配色。"""
+        try:
+            if event.type() in (QEvent.PaletteChange, QEvent.ApplicationPaletteChange):
+                QTimer.singleShot(0, self._on_palette_changed)
+        except Exception:
+            pass
+        super().changeEvent(event)
+
+    def _on_palette_changed(self):
+        try:
+            self._refresh_search_theme_colors()
+        except Exception:
+            pass
 
     def closeEvent(self, event):
         self._save_config()
@@ -986,6 +1098,16 @@ class MainWindow(QMainWindow):
         try:
             if getattr(self, "_tray_icon", None) is not None:
                 self._tray_icon.hide()
+        except Exception:
+            pass
+        try:
+            if getattr(self, "_queue_dialog", None) is not None:
+                self._queue_dialog.close()
+        except Exception:
+            pass
+        try:
+            for _t in list(getattr(self._toasts, "_items", [])):
+                _t.close()
         except Exception:
             pass
         super().closeEvent(event)
@@ -1014,16 +1136,24 @@ class MainWindow(QMainWindow):
             pass
         self._video_status = status
 
+    def _is_dark_theme(self):
+        """当前是否深色主题（按窗口调色板判断，与系统浅色/深色一致）。"""
+        try:
+            return self.palette().color(QPalette.Window).lightness() < 128
+        except Exception:
+            return False
+
     def _status_text(self, vid):
         s = self._video_status.get(vid or "", {})
         d, u = s.get("downloaded"), s.get("uploaded")
+        dark = self._is_dark_theme()
         if d and u:
-            return "已下载+上传", QColor("#8E44AD")
+            return "已下载+上传", QColor("#C792EA" if dark else "#8E44AD")
         if u:
-            return "已上传", QColor("#C0392B")
+            return "已上传", QColor("#FF7B7B" if dark else "#C0392B")
         if d:
-            return "已下载", QColor("#2980B9")
-        return "未处理", QColor("#888888")
+            return "已下载", QColor("#63B3ED" if dark else "#2980B9")
+        return "未处理", QColor("#A0AEC0" if dark else "#888888")
 
     def _status_tooltip(self, vid):
         """状态列的悬停说明：反映该视频的下载/上传记录。"""
@@ -1043,17 +1173,84 @@ class MainWindow(QMainWindow):
             return "已下载到本地（可在「上传到 B站」页下方本地视频列表找到）"
         return "未处理：尚未下载过，也未上传到 B站"
 
+    def _refresh_search_status_cells(self):
+        """根据永久记录重画搜索结果「状态」列并重铺勾选行底色（不写日志）。"""
+        self._load_video_status()
+        if not hasattr(self, "table"):
+            return
+        for row in range(self.table.rowCount()):
+            if row >= len(self.search_results):
+                break
+            vid = self.search_results[row].get("id", "")
+            txt, color = self._status_text(vid)
+            self.table.setItem(row, 6, make_cell(txt, self._status_tooltip(vid), color))
+            self._apply_search_row_colors(row)
+        self.apply_filter()
+
     def refresh_video_status(self):
         self.begin_log_group("刷新视频状态标记")
-        self._load_video_status()
-        for row in range(self.table.rowCount()):
-            if row < len(self.search_results):
-                vid = self.search_results[row].get("id", "")
-                txt, color = self._status_text(vid)
-                item = make_cell(txt, self._status_tooltip(vid), color)
-                self.table.setItem(row, 6, item)
-        self.apply_filter()
+        self._refresh_search_status_cells()
         self.notify("已根据永久记录刷新 %d 条视频的状态标记" % self.table.rowCount())
+
+    def _refresh_search_theme_colors(self):
+        """浅色/深色主题切换时，同步搜索结果里与主题相关的文字色、状态色和勾选行底色。"""
+        if not hasattr(self, "table"):
+            return
+        dark = self._is_dark_theme()
+        for row, v in enumerate(self.search_results):
+            if row >= self.table.rowCount():
+                break
+            date_txt = v.get("upload_date", "—") or "—"
+            no_date = (v.get("date_status") in ("need_cookie", "cookie_fail", "quick_mode")
+                       or date_txt == "—")
+            item = self.table.item(row, 3)
+            if item is not None:
+                if no_date:
+                    item.setForeground(QColor("#A0AEC0" if dark else "#999999"))
+                else:
+                    item.setData(Qt.ForegroundRole, None)
+            url_item = self.table.item(row, 8)
+            if url_item is not None:
+                url_item.setForeground(QColor("#82B1FF" if dark else "#2b6cb0"))
+        self._refresh_search_status_cells()
+
+    # ---- 搜索结果：勾选行整行底色（浅色=浅蓝 / 深色=深蓝，奇偶行深浅不同） ----
+    _SEARCH_ROW_TINTS_LIGHT = ("#DCE9FB", "#C9DEF5")
+    _SEARCH_ROW_TINTS_DARK = ("#1F3B54", "#274B69")
+
+    def _search_row_tints(self):
+        return self._SEARCH_ROW_TINTS_DARK if self._is_dark_theme() else self._SEARCH_ROW_TINTS_LIGHT
+
+    def _apply_search_row_colors(self, row):
+        """已勾选行铺整行底色（奇偶两种深浅区分行），未勾选恢复默认交替色。
+
+        底色随浅色/深色主题切换；不给复选框本身设样式表（保留系统原生对勾），
+        鼠标选中的行仍由系统高亮色覆盖。
+        """
+        if not hasattr(self, "table") or not (0 <= row < self.table.rowCount()):
+            return
+        cb = self.table.cellWidget(row, 0)
+        checked = bool(cb.isChecked()) if isinstance(cb, QCheckBox) else False
+        color = self._search_row_tints()[row % 2] if checked else None
+        for col in range(0, self.table.columnCount()):
+            item = self.table.item(row, col)
+            if item is None:
+                continue
+            if color:
+                item.setBackground(QBrush(QColor(color)))
+            else:
+                item.setData(Qt.BackgroundRole, None)
+        combo = self._row_format_combo(row)
+        if combo is not None:
+            if color:
+                fg = "#F0F4F8" if self._is_dark_theme() else "#1F1F1F"
+                combo.setStyleSheet("QComboBox { background-color: %s; color: %s; }" % (color, fg))
+            else:
+                combo.setStyleSheet("")
+
+    def _on_search_check_toggled(self, row, checked=False):
+        self._apply_search_row_colors(row)
+        self._save_search_results()
 
     def apply_filter(self):
         """按状态筛选显示行（隐藏不匹配的行）。"""
@@ -1195,9 +1392,25 @@ class MainWindow(QMainWindow):
         if reason in (QSystemTrayIcon.Trigger, QSystemTrayIcon.DoubleClick):
             self._show_from_tray()
 
-    def desktop_notify(self, title, message):
-        """系统级桌面通知（Windows 通知/气泡），带标题与内容，不阻塞主窗口。"""
+    def desktop_notify(self, title, message, level="info"):
+        """桌面通知：程序自绘右下角弹窗（不依赖 Windows 通知开关/托盘气泡，不抢焦点）。
+
+        点击弹窗会显示主窗口并让它关闭；失败时再退回托盘气泡。
+        level: info / success / warn / error（影响色条与停留时长）。
+        """
         text = str(message or "")
+        try:
+            self._toasts.show(
+                str(title), text, level=level,
+                duration=7500 if level in ("error", "warn") else 5500,
+                on_click=self._show_from_tray, dark=self._is_dark_theme())
+            try:
+                QApplication.alert(self, 2000)
+            except Exception:
+                pass
+            return True
+        except Exception:
+            pass
         try:
             if self._tray_icon is not None:
                 try:
@@ -1381,6 +1594,7 @@ class MainWindow(QMainWindow):
             if v.get("formats"):
                 continue
             self.table.setItem(row, 7, make_cell(txt, tip))
+            self._apply_search_row_colors(row)
 
     def _row_format_combo(self, row):
         w = self.table.cellWidget(row, 7)
@@ -1406,6 +1620,7 @@ class MainWindow(QMainWindow):
         combo.currentIndexChanged.connect(lambda _i, r=row, c=combo: self.on_row_format_changed(r, c))
         self._style_combo_popup(combo)
         self.table.setCellWidget(row, 7, combo)
+        self._apply_search_row_colors(row)
 
     def _sync_row_format_combo(self, row):
         combo = self._row_format_combo(row)
@@ -1645,7 +1860,11 @@ class MainWindow(QMainWindow):
         for row in range(self.table.rowCount()):
             cb = self.table.cellWidget(row, 0)
             if cb:
+                cb.blockSignals(True)
                 cb.setChecked(checked)
+                cb.blockSignals(False)
+                self._apply_search_row_colors(row)
+        self._save_search_results()
 
     def do_search(self):
         self.begin_log_group("搜索 YouTube 视频")
@@ -1732,7 +1951,9 @@ class MainWindow(QMainWindow):
         for i, v in enumerate(results):
             cb = QCheckBox()
             cb.setChecked(bool(v.get("_checked", True)))
-            cb.setToolTip("勾选后参与下载")
+            cb.setToolTip("勾选后参与下载（勾选行整行底色，选中行仍是系统高亮色）")
+            cb.toggled.connect(lambda checked, r=i: self._on_search_check_toggled(r, checked))
+            self.table.setItem(i, 0, QTableWidgetItem(""))
             self.table.setCellWidget(i, 0, cb)
             title = v.get("title", "")
             self.table.setItem(i, 1, make_cell(title, "完整标题：\n" + title))
@@ -1744,7 +1965,7 @@ class MainWindow(QMainWindow):
                 date_tip = "未获取到单条上传时间\n原因：这是 YouTube 快速搜索模式的平台限制（不返回每条视频的精确上传日期）。\n时间过滤器本身已在搜索时由 YouTube 服务端生效。"
             else:
                 date_tip = "上传日期：%s" % date_txt
-            date_color = QColor("#999999") if no_date else None
+            date_color = QColor("#A0AEC0" if self._is_dark_theme() else "#999999") if no_date else None
             self.table.setItem(i, 3, make_cell(date_txt, date_tip, date_color))
             dur = v.get("duration", "")
             self.table.setItem(i, 4, make_cell(dur, "视频时长：%s" % (dur if dur else "未知")))
@@ -1762,7 +1983,9 @@ class MainWindow(QMainWindow):
                        QUALITY_LABEL_BY_KEY.get(self._quality_key, "最高画质（默认）"))
                 self.table.setItem(i, 7, make_cell(self._default_cell_text(), tip))
             url = v.get("url", "")
-            self.table.setItem(i, 8, make_cell(url, "视频地址（双击在浏览器打开）：\n%s" % url, QColor("#2b6cb0")))
+            link_color = "#82B1FF" if self._is_dark_theme() else "#2b6cb0"
+            self.table.setItem(i, 8, make_cell(url, "视频地址（双击在浏览器打开）：\n%s" % url, QColor(link_color)))
+            self._apply_search_row_colors(i)
         self.apply_filter()
         self._update_quality_combo_for_row(self._current_table_row())
         if results:
@@ -1807,16 +2030,47 @@ class MainWindow(QMainWindow):
                             % (v["title"][:30], v.get("size_text", "未知")), "warn")
         subtitle_mode = self.cb_subtitle.currentData() or "none"
         w = DownloadWorker(selected, save_dir, proxy, self.current_cookie_file(),
-                           browser, quality=default_quality, subtitle_mode=subtitle_mode)
+                           browser, quality=default_quality, subtitle_mode=subtitle_mode,
+                           max_attempts=self.sp_retries.value())
+        self._bind_download_worker(w)
+        w.start()
+
+    def _bind_download_worker(self, w):
+        """统一连接 DownloadWorker 信号并初始化下载队列显示。"""
         w.log.connect(self.log)
         w.progress.connect(self.on_download_progress)
         w.item_done.connect(self.on_item_downloaded)
         w.item_failed.connect(self.on_item_download_failed)
         w.failed.connect(self.on_worker_failed)
         w.done.connect(lambda r: self.on_download_all_done(r))
+        w.queue_changed.connect(self._on_download_queue_changed)
         self._download_fail_count = 0
+        self._download_batch_total = len(getattr(w, "videos", []) or [])
         self.workers.append(w)
-        w.start()
+        self._set_download_queue(w.queue_snapshot())
+
+    def _on_download_queue_changed(self, queue):
+        self._set_download_queue(queue)
+
+    def _set_download_queue(self, queue):
+        self._download_queue = [dict(x) for x in (queue or [])]
+        if self._queue_dialog is not None and self._queue_dialog.isVisible():
+            self._queue_dialog.set_queue(self._download_queue)
+        total = len(self._download_queue)
+        if total:
+            done = sum(1 for x in self._download_queue
+                       if x.get("state") in ("成功", "失败"))
+            self.btn_queue.setText("查看下载队列 %d/%d" % (done, total))
+        else:
+            self.btn_queue.setText("查看下载队列")
+
+    def show_download_queue(self):
+        if self._queue_dialog is None:
+            self._queue_dialog = DownloadQueueDialog(self)
+        self._queue_dialog.set_queue(getattr(self, "_download_queue", []))
+        self._queue_dialog.show()
+        self._queue_dialog.raise_()
+        self._queue_dialog.activateWindow()
 
     def on_download_progress(self, pct, txt):
         self.prog_download.setValue(max(0, pct))
@@ -1831,10 +2085,9 @@ class MainWindow(QMainWindow):
                          res.get("url", ""), res["path"], detail=val,
                          channel=res.get("channel", ""))
         self.log("已记录下载: %s（画质: %s）" % (os.path.basename(res["path"]), qdesc or "默认"))
-        self.refresh_local_videos()
-        self._load_video_status()
+        self._refresh_history()   # 同步永久记录列表、本地列表、搜索结果状态列
         title = res.get("title") or res.get("video_id") or os.path.basename(res["path"])
-        self.desktop_notify("下载成功", "《%s》\n已保存: %s" % (title, os.path.basename(res["path"])))
+        self.desktop_notify("下载成功", "《%s》\n已保存: %s" % (title, os.path.basename(res["path"])), "success")
 
     def on_item_download_failed(self, info):
         """单个视频下载失败：写入永久记录 + 桌面通知，不影响同批其余视频。"""
@@ -1845,12 +2098,13 @@ class MainWindow(QMainWindow):
                          "", detail=err, channel=info.get("channel", ""))
         self.log("已记录下载失败: 《%s》 %s" % (title, err), "error")
         self._refresh_history()
-        self.desktop_notify("下载失败", "《%s》\n%s" % (title, err[:300]))
+        self.desktop_notify("下载失败", "《%s》\n%s" % (title, err[:300]), "error")
 
     def on_download_all_done(self, results):
         self.btn_download.setEnabled(True)
         self.prog_download.setValue(100)
         failed = getattr(self, "_download_fail_count", 0)
+        total = getattr(self, "_download_batch_total", 0)
         if failed:
             self.lbl_download.setText("结束：成功 %d，失败 %d" % (len(results), failed))
             self._refresh_history()
@@ -1860,6 +2114,10 @@ class MainWindow(QMainWindow):
             self.lbl_download.setText("完成 %d 个视频" % len(results))
             self._refresh_history()
             self.notify("下载完成：成功 %d 个视频。可切换到「② 上传到 B站」标签页投稿。" % len(results))
+        if total > 1:
+            self.desktop_notify("下载批次结束",
+                                "共 %d 个任务：成功 %d，失败 %d" % (total, len(results), failed),
+                                "success" if not failed else "warn")
 
     def _lookup_video_meta(self, path="", video_id=""):
         """从本地视频列表/永久记录里按路径或视频ID找回 url/title/id/channel/bvid。"""
@@ -2324,15 +2582,9 @@ class MainWindow(QMainWindow):
             save_dir, self._quality_desc(), self.cb_subtitle.currentText(),
             "直连" if self.chk_no_proxy.isChecked() else ("代理 " + (proxy or "未填写"))))
         w = DownloadWorker([v], save_dir, proxy, self.current_cookie_file(), browser,
-                           quality=self._quality_key or "best", subtitle_mode=subtitle_mode)
-        w.log.connect(self.log)
-        w.progress.connect(self.on_download_progress)
-        w.item_done.connect(self.on_item_downloaded)
-        w.item_failed.connect(self.on_item_download_failed)
-        w.failed.connect(self.on_worker_failed)
-        w.done.connect(lambda r: self.on_download_all_done(r))
-        self._download_fail_count = 0
-        self.workers.append(w)
+                           quality=self._quality_key or "best", subtitle_mode=subtitle_mode,
+                           max_attempts=self.sp_retries.value())
+        self._bind_download_worker(w)
         self.notify("已切换到「① 搜索与下载」开始重新下载: %s" % title[:30])
         w.start()
 
@@ -2516,7 +2768,7 @@ class MainWindow(QMainWindow):
                          detail=msg, channel=task.get("channel", ""))
         self.log("字幕自动补传失败: 《%s》 BV %s %s" % (title[:30], bvid, msg), "error")
         self.notify("字幕自动补传失败: 《%s》 BV %s %s" % (title[:24], bvid, msg), "error")
-        self.desktop_notify("字幕上传失败", "《%s》\nBV号: %s\n%s" % (title, bvid, str(msg)[:200]))
+        self.desktop_notify("字幕上传失败", "《%s》\nBV号: %s\n%s" % (title, bvid, str(msg)[:200]), "error")
 
     def on_pending_subtitles_checked(self, results):
         self._pending_polling = False
@@ -2539,7 +2791,7 @@ class MainWindow(QMainWindow):
                 self.log("自动补传字幕成功: 《%s》 BV %s %s" % (title[:30], bvid, res.get("msg", "")))
                 self.notify("字幕已自动补传成功: 《%s》 BV %s" % (title[:24], bvid), "success")
                 self.desktop_notify("字幕上传成功", "《%s》\nBV号: %s\n%s" % (
-                    title, bvid, res.get("msg", "")))
+                    title, bvid, res.get("msg", "")), "success")
                 changed = True
                 need_refresh = True
                 continue
@@ -2668,6 +2920,9 @@ class MainWindow(QMainWindow):
             "tid": self.cb_tid.currentData(),
             "copyright": 1 if self.chk_copyright.isChecked() else 2,
             "dtime": dtime,
+            # 供「永久记录右键重新上传」恢复：是否同时传字幕、手选字幕路径
+            "want_subtitle": bool(self.chk_subtitle.isChecked()),
+            "subtitle_path": (manual_sub if self.chk_subtitle.isChecked() else ""),
         }
         proxy = self.current_proxy()
         self.btn_upload.setEnabled(False)
@@ -2675,6 +2930,7 @@ class MainWindow(QMainWindow):
         self.prog_publish.setValue(0)
         self._upload_title = meta["title"]
         self._upload_ctx = dict(data)
+        self._upload_meta = dict(meta)
         w = UploadWorker(data["path"], cookie, meta, proxy, self.cb_line.currentText(),
                          want_subtitle=self.chk_subtitle.isChecked(),
                          subtitle_path=manual_sub if self.chk_subtitle.isChecked() else "")
@@ -2701,7 +2957,7 @@ class MainWindow(QMainWindow):
             bvid = (result.get("data") or {}).get("bvid", "")
         except Exception:
             pass
-        title = self.ed_title.text().strip()
+        title = (getattr(self, "_upload_title", "") or self.ed_title.text().strip() or "视频")
         self.history.add("上传/B站", "成功", data.get("id", ""), title,
                          data.get("url", ""), data["path"], bvid=bvid, detail="投稿成功",
                          channel=data.get("channel", ""))
@@ -2746,7 +3002,7 @@ class MainWindow(QMainWindow):
         self.notify("发布成功！视频已提交到 B站，BV号: %s（审核通过后将公开可见）%s" % (bvid or "-", sub_note))
         self.desktop_notify("上传成功", "《%s》\nBV号: %s%s" % (
             title or "视频", bvid or "见 B站创作中心",
-            ("\n字幕：" + sub_note.lstrip("；")) if sub_note else ""))
+            ("\n字幕：" + sub_note.lstrip("；")) if sub_note else ""), "success")
 
     def on_upload_failed(self, msg):
         self.btn_upload.setEnabled(True)
@@ -2754,15 +3010,21 @@ class MainWindow(QMainWindow):
         self.lbl_publish.setText("失败")
         ctx = getattr(self, "_upload_ctx", {}) or {}
         title = getattr(self, "_upload_title", "") or self.ed_title.text().strip() or "视频"
+        meta_text = ""
+        try:
+            um = getattr(self, "_upload_meta", {}) or {}
+            meta_text = json.dumps(um, ensure_ascii=False) if um else ""
+        except Exception:
+            meta_text = ""
         self.history.add("上传/B站", "失败", ctx.get("id", ""), title,
                          ctx.get("url", ""), ctx.get("path", ""),
-                         detail=msg, channel=ctx.get("channel", ""))
+                         detail=msg, channel=ctx.get("channel", ""), meta=meta_text)
         self._refresh_history()
         self.refresh_local_videos()
         self._load_video_status()
         self.log("上传/发布失败: " + msg)
         self.notify("上传失败: 《%s》 %s" % (title, msg), "error")
-        self.desktop_notify("上传失败", "《%s》\n%s" % (title, str(msg)[:300]))
+        self.desktop_notify("上传失败", "《%s》\n%s" % (title, str(msg)[:300]), "error")
 
     # ==================== 标签页3 逻辑 ====================
     def _on_history_filter_changed(self, *args):
@@ -2787,12 +3049,12 @@ class MainWindow(QMainWindow):
         return all(t in hay for t in tokens)
 
     def _refresh_history(self):
-        self._history_rows = self.history.query_with_id(limit=500)
+        self._history_rows = self.history.query_with_id(limit=5000)
         self._render_history()
         # 记录变化后同步刷新本地视频列表与搜索结果状态
         if hasattr(self, "tbl_local"):
             self.refresh_local_videos()
-        self._load_video_status()
+        self._refresh_search_status_cells()
 
     def _render_history(self):
         rows = getattr(self, "_history_rows", [])
@@ -2801,6 +3063,7 @@ class MainWindow(QMainWindow):
         key = self.cb_hist_field.currentData() if hasattr(self, "cb_hist_field") else "all"
         if tokens:
             rows = [r for r in rows if self._history_matches(r[1:], key, tokens)]
+        self._history_view_rows = rows
         total = len(getattr(self, "_history_rows", []))
         if hasattr(self, "lbl_hist_count"):
             self.lbl_hist_count.setText("显示 %d / 共 %d 条" % (len(rows), total))
@@ -2833,6 +3096,228 @@ class MainWindow(QMainWindow):
                     else:
                         color = QColor("red")
                 self.tbl_history.setItem(i, j, make_cell(val, tips[j], color))
+
+    # ---- 永久记录右键：失败任务重新下载 / 重新上传（区分视频与字幕） ----
+    def _history_row_dict(self, row):
+        rows = getattr(self, "_history_view_rows", [])
+        if not (0 <= row < len(rows)):
+            return {}
+        r = rows[row]
+        return {
+            "id": r[0], "ts": r[1], "action": r[2] or "", "status": r[3] or "",
+            "video_id": r[4] or "", "title": r[5] or "", "url": r[6] or "",
+            "local_path": r[7] or "", "bvid": r[8] or "", "detail": r[9] or "",
+            "channel": (r[10] if len(r) > 10 else "") or "",
+            "meta": (r[11] if len(r) > 11 else "") or "",
+        }
+
+    @staticmethod
+    def _is_failed_download(rec):
+        a = rec.get("action") or ""
+        return "下载" in a and "上传" not in a and (rec.get("status") or "") == "失败"
+
+    @staticmethod
+    def _is_failed_video_upload(rec):
+        a = rec.get("action") or ""
+        return "上传" in a and "字幕" not in a and (rec.get("status") or "") == "失败"
+
+    @staticmethod
+    def _is_failed_subtitle(rec):
+        a = rec.get("action") or ""
+        return "上传" in a and "字幕" in a and (rec.get("status") or "") == "失败"
+
+    def show_history_context_menu(self, pos):
+        item = self.tbl_history.itemAt(pos)
+        if item is None:
+            return
+        row = item.row()
+        rows = getattr(self, "_history_view_rows", [])
+        if not (0 <= row < len(rows)):
+            return
+        clicked = self._history_row_dict(row)
+        sel_rows = sorted({i.row() for i in self.tbl_history.selectedIndexes()})
+        if row not in sel_rows:
+            sel_rows = [row]
+        sel_recs = [self._history_row_dict(r) for r in sel_rows if 0 <= r < len(rows)]
+        menu = QMenu(self)
+        acts = []
+        if self._is_failed_download(clicked):
+            dl = [r for r in sel_recs if self._is_failed_download(r)]
+            if clicked not in dl:
+                dl = [clicked]
+            if len(dl) > 1:
+                act = menu.addAction("重新下载选中的 %d 个失败下载任务" % len(dl))
+            else:
+                act = menu.addAction("重新下载该视频（失败任务重试）")
+            act.triggered.connect(lambda *_, rs=dl: self._retry_download_records(rs))
+            acts.append(act)
+        if self._is_failed_video_upload(clicked):
+            act = menu.addAction("重新上传该视频（使用当时保存的投稿设置）")
+            act.triggered.connect(lambda *_, rec=clicked: self._retry_upload_record(rec))
+            acts.append(act)
+        if self._is_failed_subtitle(clicked):
+            rec = clicked
+            path = (rec.get("local_path") or "").strip()
+            srt = find_srt_for_video(path) if path else ""
+            act1 = menu.addAction("重新上传字幕（视频旁同名 SRT）")
+            if not srt or not (rec.get("bvid") or "").strip():
+                act1.setEnabled(False)
+                act1.setToolTip("未找到视频旁同名 .srt 字幕，或该记录没有 BV 号；可改用下面「选择字幕文件」")
+            act1.triggered.connect(lambda *_, r=rec, s=srt: self._retry_subtitle_record(r, srt_path=s))
+            acts.append(act1)
+            act2 = menu.addAction("选择字幕文件重新上传字幕...")
+            if not (rec.get("bvid") or "").strip():
+                act2.setEnabled(False)
+                act2.setToolTip("该记录没有 BV 号，无法补传字幕")
+            act2.triggered.connect(lambda *_, r=rec: self._retry_subtitle_record(r, pick=True))
+            acts.append(act2)
+        if not acts:
+            act = menu.addAction("仅「失败」的下载/上传记录支持右键重试")
+            act.setEnabled(False)
+        menu.exec(self.tbl_history.viewport().mapToGlobal(pos))
+
+    def _retry_download_records(self, records):
+        """永久记录右键：重新下载失败任务（支持多选；沿用「① 搜索与下载」当前设置）。"""
+        recs = [r for r in (records or []) if (r.get("url") or "").strip()]
+        if not recs:
+            self.notify("选中的失败记录没有 YouTube 地址，无法重新下载", "warn")
+            return
+        if not self.btn_download.isEnabled():
+            self.notify("当前已有下载任务在进行，请等它结束后再重试", "warn")
+            return
+        self.begin_log_group("重新下载（永久记录失败任务）")
+        self.tabs.setCurrentIndex(0)
+        save_dir = self.ed_save_dir.text().strip() or os.path.join(app_dir(), "downloads")
+        proxy = self.current_proxy()
+        browser = self.current_browser()
+        subtitle_mode = self.cb_subtitle.currentData() or "none"
+        prefix = self.ed_filename.text().strip()
+        videos = []
+        for rec in recs:
+            title = (rec.get("title") or rec.get("video_id") or "视频").strip()
+            v = {"id": rec.get("video_id", ""), "title": title,
+                 "url": (rec.get("url") or "").strip(), "channel": rec.get("channel", ""),
+                 "duration": "", "duration_sec": 0, "view_count": 0,
+                 "upload_date": "—", "description": ""}
+            if prefix:
+                v["title"] = "%s_%s" % (prefix, title)
+            videos.append(v)
+        self.btn_download.setEnabled(False)
+        self.prog_download.setValue(0)
+        for v in videos:
+            self.log("重新下载失败任务: 《%s》 %s" % (v["title"][:40], v["url"]))
+        self.log("保存目录: %s | 默认清晰度: %s | 字幕: %s | 网络方式: %s" % (
+            save_dir, self._quality_desc(), self.cb_subtitle.currentText(),
+            "直连" if self.chk_no_proxy.isChecked() else ("代理 " + (proxy or "未填写"))))
+        w = DownloadWorker(videos, save_dir, proxy, self.current_cookie_file(), browser,
+                           quality=self._quality_key or "best", subtitle_mode=subtitle_mode,
+                           max_attempts=self.sp_retries.value())
+        self._bind_download_worker(w)
+        w.start()
+
+    def _retry_upload_record(self, rec):
+        """永久记录右键：重新上传失败的视频稿件（恢复当时保存的投稿设置）。"""
+        path = (rec.get("local_path") or "").strip()
+        if not path or not os.path.isfile(path):
+            self.notify("该记录对应的本地视频文件不存在，无法重新上传: %s" % (
+                path or "（记录没有本地路径）"), "warn")
+            return
+        if not self.btn_upload.isEnabled():
+            self.notify("当前已有上传任务在进行，请等它结束再重试", "warn")
+            return
+        cookie = self.ed_cookie.text().strip()
+        if not cookie:
+            self.notify("请先在「② 上传到 B站」页粘贴 B站账号 Cookie，再右键重新上传", "warn")
+            self.tabs.setCurrentIndex(1)
+            return
+        meta = {}
+        raw_meta = rec.get("meta") or ""
+        if raw_meta:
+            try:
+                parsed = json.loads(raw_meta)
+                if isinstance(parsed, dict):
+                    meta = dict(parsed)
+            except Exception:
+                meta = {}
+        used_saved = bool(meta)
+        if not meta:
+            url = rec.get("url") or ""
+            meta = {
+                "title": rec.get("title") or "",
+                "desc": self.ed_desc.toPlainText().strip() or url,
+                "tags": self.ed_tags.text().strip(),
+                "source": self.ed_source.text().strip(),
+                "cover": self.ed_cover.text().strip(),
+                "tid": self.cb_tid.currentData(),
+                "copyright": 1 if self.chk_copyright.isChecked() else 2,
+                "dtime": None,
+                "want_subtitle": bool(self.chk_subtitle.isChecked()),
+                "subtitle_path": (self.ed_subtitle_file.text().strip()
+                                  if self.chk_subtitle.isChecked() else ""),
+            }
+        title = str(meta.get("title") or rec.get("title") or "").strip() or "视频"
+        meta["title"] = title
+        want_subtitle = bool(meta.get("want_subtitle", False))
+        subtitle_path = str(meta.get("subtitle_path") or "")
+        self.begin_log_group("重新上传视频（永久记录失败任务）")
+        self.tabs.setCurrentIndex(1)
+        self._upload_title = title
+        self._upload_meta = dict(meta)
+        data = {"id": rec.get("video_id", ""), "url": rec.get("url", ""), "path": path,
+                "channel": rec.get("channel", ""), "title": title}
+        self._upload_ctx = dict(data)
+        self.btn_upload.setEnabled(False)
+        self.prog_upload.setValue(0)
+        self.prog_publish.setValue(0)
+        self.lbl_upload.setText("")
+        self.lbl_publish.setText("")
+        if not used_saved:
+            self.log("该失败记录未保存当时投稿设置，已套用当前界面设置重传，请留意标题/简介/标签/分区", "warn")
+        self.log("重新上传: 《%s》 %s" % (title, path))
+        w = UploadWorker(path, cookie, meta, self.current_proxy(), self.cb_line.currentText(),
+                         want_subtitle=want_subtitle, subtitle_path=subtitle_path)
+        w.log.connect(self.log)
+        w.upload_progress.connect(self.on_upload_progress)
+        w.publish_progress.connect(self.on_publish_progress)
+        w.done.connect(lambda r, d=data: self.on_upload_done(r, d))
+        w.failed.connect(self.on_upload_failed)
+        self.workers.append(w)
+        w.start()
+
+    def _retry_subtitle_record(self, rec, srt_path="", pick=False):
+        """永久记录右键：给对应 BV 稿件补传字幕（复用本地列表的补传逻辑）。"""
+        bvid = (rec.get("bvid") or "").strip()
+        if not bvid:
+            self.notify("该记录没有 BV 号，无法重新上传字幕", "warn")
+            return
+        path = (rec.get("local_path") or "").strip()
+        if pick:
+            start_dir = os.path.dirname(path) if path else app_dir()
+            f, _ = QFileDialog.getOpenFileName(self, "选择要重新上传的字幕文件（SRT）", start_dir,
+                                               "SRT 字幕 (*.srt);;所有文件 (*.*)")
+            if not f:
+                return
+            if not f.lower().endswith(".srt"):
+                self.notify("B站字幕仅支持 .srt 文件", "warn")
+                return
+            srt_path = f
+        if not srt_path:
+            srt_path = find_srt_for_video(path)
+        if not srt_path:
+            self.notify("视频同目录下没有同名 .srt 字幕文件，请右键选择「选择字幕文件重新上传字幕...」", "warn")
+            return
+        if not os.path.isfile(srt_path):
+            self.notify("字幕文件不存在: %s" % srt_path, "warn")
+            return
+        e = {
+            "bvid": bvid,
+            "local_path": path,
+            "title": rec.get("title") or "",
+            "video_id": rec.get("video_id") or "",
+            "url": rec.get("url") or "",
+            "channel": rec.get("channel") or "",
+        }
+        self.reupload_subtitle_for_entry(e, srt_path=srt_path)
 
     def delete_selected_history(self):
         """删除选中的永久记录（支持多选）。"""

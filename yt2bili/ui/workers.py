@@ -58,33 +58,66 @@ class ProbeWorker(BaseWorker):
 
 class DownloadWorker(BaseWorker):
     def __init__(self, videos, save_dir, proxy, cookies_file="", cookies_from_browser=None,
-                 quality="best", subtitle_mode="none"):
+                 quality="best", subtitle_mode="none", max_attempts=5):
         super().__init__()
         self.videos, self.save_dir = videos, save_dir
         self.proxy, self.cookies_file = proxy, cookies_file
         self.cookies_from_browser = cookies_from_browser
         self.quality = quality
         self.subtitle_mode = subtitle_mode
+        self.max_attempts = max_attempts
         self.current = 0
         self.total = len(videos)
+        # 队列状态（供主窗口「查看下载队列」实时显示；只由本 worker 线程修改）
+        self._queue = []
+        for i, v in enumerate(videos or []):
+            self._queue.append({
+                "seq": i + 1,
+                "id": v.get("id", ""),
+                "title": v.get("title") or v.get("id") or "",
+                "url": v.get("url", ""),
+                "channel": v.get("channel", ""),
+                "state": "等待中",
+                "progress": 0,
+                "detail": "等待下载",
+                "format_desc": "",
+            })
 
     progress = Signal(int, str)   # 百分比, 文本
     item_done = Signal(dict)      # 单个视频下载成功结果
     item_failed = Signal(dict)    # 单个视频下载失败（不中断其余视频），含 title / error
+    queue_changed = Signal(list)  # 整个下载队列的状态快照（每项 dict）
+
+    def queue_snapshot(self):
+        """返回当前队列状态快照（可在启动前/其他线程安全调用）。"""
+        return [dict(x) for x in self._queue]
+
+    def _emit_queue(self):
+        self.queue_changed.emit(self.queue_snapshot())
 
     def work(self):
         results = []
-        for v in self.videos:
-            self.current += 1
+        self._emit_queue()
+        for idx, v in enumerate(self.videos):
+            self.current = idx + 1
+            q = self._queue[idx]
             prefix = "[%d/%d] " % (self.current, self.total)
             title = v.get("title") or v.get("id") or ""
             try:
                 # 每行可单独选择格式（来自「查询清晰度」下拉），未选则用下载设置的默认清晰度
                 selector, qkey, qdesc = resolve_video_format(v, self.quality)
+                q["state"] = "下载中"
+                q["progress"] = 0
+                q["detail"] = "准备下载..."
+                q["format_desc"] = qdesc
+                self._emit_queue()
                 self.log.emit(prefix + "开始: %s（画质: %s）" % (title, qdesc))
 
-                def on_prog(pct, txt):
+                def on_prog(pct, txt, _q=q):
                     self.progress.emit(pct, prefix + txt)
+                    _q["progress"] = max(0, min(100, int(pct)))
+                    _q["detail"] = str(txt).replace("\n", " ")[:200]
+                    self._emit_queue()
 
                 res = download_video(
                     v["url"], self.save_dir,
@@ -97,17 +130,28 @@ class DownloadWorker(BaseWorker):
                     title_hint=title,
                     on_progress=on_prog,
                     on_log=lambda m: self.log.emit(prefix + m),
+                    max_attempts=self.max_attempts,
                 )
             except Exception as e:
                 if isinstance(e, RuntimeError):
                     msg = str(e)
                 else:
                     msg = "%s: %s" % (type(e).__name__, e)
+                q["state"] = "失败"
+                q["detail"] = msg.replace("\n", " ")[:220]
+                self._emit_queue()
                 self.log.emit(prefix + "[错误] 下载失败: 《%s》 %s" % (title, msg))
                 self.item_failed.emit({"id": v.get("id", ""), "title": title,
                                        "url": v.get("url", ""), "channel": v.get("channel", ""),
                                        "error": msg})
                 continue
+            q["state"] = "成功"
+            q["progress"] = 100
+            q["detail"] = "已保存: %s%s" % (
+                os.path.basename(res.get("path", "")),
+                ("（%s）" % qdesc) if qdesc else "")
+            q["format_desc"] = qdesc
+            self._emit_queue()
             res["video_id"] = v.get("id", "")
             res["title"] = v.get("title", res.get("title", ""))
             res["url"] = v.get("url", res.get("url", ""))

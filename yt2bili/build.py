@@ -25,12 +25,12 @@ NAME = "YT2Bili"
 
 
 def main():
-    # 清理旧产物（保留 dist/data：里面是用户的配置与永久记录，不能删）
+    # 清理旧产物（保留 dist/data 与 dist/downloads：里面是用户的配置、永久记录和已下载视频，不能删）
     if os.path.isdir(BUILD):
         shutil.rmtree(BUILD, ignore_errors=True)
     if os.path.isdir(DIST):
         for name in os.listdir(DIST):
-            if name == "data":
+            if name in ("data", "downloads"):
                 continue
             p = os.path.join(DIST, name)
             try:

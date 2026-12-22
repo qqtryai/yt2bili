@@ -573,13 +573,14 @@ def pick_subtitle_langs(info, subtitle_mode):
 def download_video(url, dest_dir, filename=None, proxy=None, cookies_file=None,
                    cookies_from_browser=None, on_progress=None, on_log=None,
                    ffmpeg_path=None, quality="best", subtitle_mode="none",
-                   title_hint=None, format_selector=None):
+                   title_hint=None, format_selector=None, max_attempts=5):
     """下载单个视频，返回本地文件路径等元数据。
 
     quality: best/1080p/720p/480p/360p/240p/audio
     format_selector: 指定 yt-dlp 格式选择器（来自「查询清晰度」的某个具体格式），
                      传入时优先于 quality（如 '137+ba/137' 或 '18'）。
     subtitle_mode: none/bilingual/zh/en  （bilingual=中英双语优先）
+    max_attempts: 网络中断/超时等可重试错误的自动重试总次数（默认 5，范围 1~10）。
     """
     ensure_dir(dest_dir)
     ffmpeg_path = ffmpeg_path or vendor_ffmpeg()
@@ -643,6 +644,7 @@ def download_video(url, dest_dir, filename=None, proxy=None, cookies_file=None,
         on_log("网络方式: %s" % (("代理 " + proxy) if proxy else "直连"))
         _log_cookie_source(cookies_file, cookies_from_browser, on_log)
         on_log("JS 求解运行时: %s" % _js_runtime_desc())
+        on_log("下载中断自动重试次数: %d 次" % max_attempts)
         if format_selector:
             on_log("下载格式: 指定格式（选择器 %s）" % fmt)
         else:
@@ -652,7 +654,6 @@ def download_video(url, dest_dir, filename=None, proxy=None, cookies_file=None,
         else:
             on_log("开始下载: %s" % url)
 
-    max_attempts = 3
     info = None
     final_path = ""
     last_err = None
