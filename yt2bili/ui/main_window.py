@@ -28,6 +28,7 @@ from ..backend.store import HistoryStore, ConfigStore
 from ..backend.bili_client import COMMON_TIDS, parse_cookie
 from ..backend.youtube_client import (
     parse_date_filter, format_label, resolve_video_format, QUALITY_LABELS,
+    parse_video_ref,
 )
 from ..backend.subtitle import find_srt_for_video, detect_subtitle_lan, SUBTITLE_LAN_DOCS
 from .workers import (SearchWorker, DownloadWorker, VerifyWorker, UploadWorker,
@@ -341,11 +342,15 @@ class MainWindow(QMainWindow):
     def _tab_search(self):
         w = QWidget()
         lay = QVBoxLayout(w)
-        lay.setContentsMargins(12, 12, 12, 12)
+        lay.setContentsMargins(8, 6, 8, 6)
+        lay.setSpacing(4)
 
         # 代理设置
         g_proxy = QGroupBox("代理服务器设置（访问 YouTube 需要）")
         p = QGridLayout(g_proxy)
+        p.setContentsMargins(8, 4, 8, 4)
+        p.setHorizontalSpacing(6)
+        p.setVerticalSpacing(3)
         p.addWidget(QLabel("代理 IP:"), 0, 0)
         self.ed_ip = QLineEdit("127.0.0.1")
         self.ed_ip.setMaximumWidth(180)
@@ -361,7 +366,9 @@ class MainWindow(QMainWindow):
         self.chk_no_proxy.setToolTip("勾选后所有 YouTube 请求直连，不走上面的代理；默认使用代理")
         self.chk_no_proxy.toggled.connect(self.on_no_proxy_toggled)
         p.addWidget(self.chk_no_proxy, 0, 5)
-        p.addWidget(QLabel("YouTube 登录(可选，遇机器人验证时):"), 1, 0)
+        lbl_yt_login = QLabel("YouTube 登录(可选):")
+        lbl_yt_login.setToolTip("可选：遇机器人验证时，选择已登录 YouTube 的浏览器读取 Cookie；也可用右侧 Cookie 文件。")
+        p.addWidget(lbl_yt_login, 1, 0)
         self.cb_browser = QComboBox()
         self.cb_browser.addItem("不使用（关闭 Cookie）", None)
         for _b in ("edge", "chrome", "firefox", "brave", "chromium"):
@@ -370,7 +377,7 @@ class MainWindow(QMainWindow):
         p.addWidget(self.cb_browser, 1, 1)
         p.addWidget(QLabel("或 Cookie 文件:"), 1, 2)
         self.ed_cookies_file = QLineEdit()
-        self.ed_cookies_file.setPlaceholderText("Netscape 格式的 cookies.txt（见右侧说明）")
+        self.ed_cookies_file.setPlaceholderText("Netscape 格式 cookies.txt（点 ? 看导出说明）")
         self.ed_cookies_file.setToolTip("Cookie 文件优先于左侧浏览器 Cookie。\n注意：仅清空本输入框 ≠ 关闭 Cookie —— 若左侧选了浏览器，仍会读取该浏览器 Cookie。\n要完全不用 Cookie：取消下方「使用 Cookie」或左侧选「不使用（关闭 Cookie）」。")
         p.addWidget(self.ed_cookies_file, 1, 3)
         btn_cookie = QPushButton("浏览...")
@@ -380,7 +387,7 @@ class MainWindow(QMainWindow):
         btn_cookie_clear.clicked.connect(self.clear_cookies_file)
         btn_cookie_help = QToolButton()
         btn_cookie_help.setText("?")
-        btn_cookie_help.setToolTip("Cookie 文件说明")
+        btn_cookie_help.setToolTip("Cookie 文件说明（从浏览器导出 Netscape 格式 cookies.txt，用于下载高清视频时通过 YouTube 登录验证）")
         btn_cookie_help.clicked.connect(self.show_cookie_file_help)
         cbox = QHBoxLayout()
         cbox.setContentsMargins(0, 0, 0, 0)
@@ -399,43 +406,63 @@ class MainWindow(QMainWindow):
         p.addWidget(self.lbl_cookie_mode, 2, 3, 1, 3)
         self.ed_cookies_file.textChanged.connect(self._on_cookie_ui_changed)
         self.cb_browser.currentIndexChanged.connect(self._on_cookie_ui_changed)
-        lbl_cookie_hint = QLabel("Cookie 文件 = 从浏览器导出的 Netscape 格式 cookies.txt，用于下载高清视频时通过 YouTube 登录验证。点 ? 查看导出方法。")
-        lbl_cookie_hint.setWordWrap(True)
-        lbl_cookie_hint.setStyleSheet("color: #888; font-size: 11px;")
-        p.addWidget(lbl_cookie_hint, 3, 0, 1, 6)
         lay.addWidget(g_proxy)
 
-        # 搜索条件
+        # 搜索条件（两行：关键词/频道 + 数量/时间过滤）
         g_search = QGroupBox("搜索条件")
         s = QGridLayout(g_search)
-        s.addWidget(QLabel("视频类型 / 关键词:"), 0, 0)
+        s.setContentsMargins(8, 4, 8, 4)
+        s.setHorizontalSpacing(6)
+        s.setVerticalSpacing(3)
+        s.addWidget(QLabel("关键词 / 视频地址:"), 0, 0)
         self.ed_keyword = QLineEdit("d2r speedrun")
-        s.addWidget(self.ed_keyword, 0, 1, 1, 3)
-        s.addWidget(QLabel("显示数目:"), 1, 0)
-        self.sp_count = QSpinBox()
-        self.sp_count.setRange(1, 200)
-        self.sp_count.setValue(20)
-        s.addWidget(self.sp_count, 1, 1)
-
-        s.addWidget(QLabel("上传时间过滤器:"), 1, 2)
-        self.ed_date = QLineEdit("")
-        self.ed_date.setPlaceholderText("留空=全部； today/week/month/year；如 20250101 或 20250101-20250630")
-        s.addWidget(self.ed_date, 1, 3)
-
-        self.cb_date_preset = QComboBox()
-        self.cb_date_preset.addItems(["预设: 自定义/全部", "今天", "本周(7天)", "本月(30天)", "今年(365天)"])
-        self.cb_date_preset.currentIndexChanged.connect(self.on_date_preset)
-        s.addWidget(self.cb_date_preset, 1, 4)
+        self.ed_keyword.setPlaceholderText("关键词，或直接粘贴 YouTube 视频地址（youtu.be/xxx、m.youtube.com/watch?v=xxx 等）")
+        self.ed_keyword.setToolTip(
+            "1) 普通关键词：在 YouTube 搜索；\n"
+            "2) 限定频道（右侧填频道）时：只在该频道内搜索；\n"
+            "3) 直接粘贴 YouTube 视频地址（桌面/手机浏览器复制均可，带不带 http(s):// 都行）：\n"
+            "   自动识别为单个视频加入搜索结果，不执行关键词搜索。")
+        s.addWidget(self.ed_keyword, 0, 1)
+        lbl_channel = QLabel("限定频道(可选):")
+        lbl_channel.setToolTip("只显示这个频道的搜索结果：可填频道名（如 looter）、@handle、频道主页链接或 UC 开头的频道ID。\n关键词留空则列出频道最新视频；频道内搜索不支持时间过滤器。")
+        s.addWidget(lbl_channel, 0, 2)
+        self.ed_channel = QLineEdit("")
+        self.ed_channel.setPlaceholderText("留空=全站；可填频道名 looter / @handle / 频道链接 / UC频道ID")
+        self.ed_channel.setToolTip(
+            "只显示这个频道的搜索结果：\n"
+            "· 填频道名（如 looter）：自动查找该频道（同名时优先完全匹配，日志会打印选中的频道）；\n"
+            "· 填 @handle / https://www.youtube.com/@xxx / /channel/UC...：直接使用该频道；\n"
+            "· 关键词留空则列出该频道最新视频；关键词非空则在该频道内按关键词搜索。\n"
+            "· 粘贴视频地址时忽略此栏。频道内搜索不支持时间过滤器。")
+        s.addWidget(self.ed_channel, 0, 3)
 
         self.btn_search = QPushButton("搜索 YouTube")
         self.btn_search.setObjectName("primary")
         self.btn_search.clicked.connect(self.do_search)
         s.addWidget(self.btn_search, 0, 4)
+
+        s.addWidget(QLabel("显示数目:"), 1, 0)
+        self.sp_count = QSpinBox()
+        self.sp_count.setRange(1, 200)
+        self.sp_count.setValue(20)
+        s.addWidget(self.sp_count, 1, 1, Qt.AlignLeft)
+        s.addWidget(QLabel("上传时间过滤器:"), 1, 2)
+        self.ed_date = QLineEdit("")
+        self.ed_date.setPlaceholderText("留空=全部； today/week/month/year；如 20250101 或 20250101-20250630")
+        s.addWidget(self.ed_date, 1, 3)
+        self.cb_date_preset = QComboBox()
+        self.cb_date_preset.addItems(["预设: 自定义/全部", "今天", "本周(7天)", "本月(30天)", "今年(365天)"])
+        self.cb_date_preset.currentIndexChanged.connect(self.on_date_preset)
+        s.addWidget(self.cb_date_preset, 1, 4)
+        s.setColumnStretch(1, 3)
+        s.setColumnStretch(3, 2)
         lay.addWidget(g_search)
 
-        # 结果列表
+        # 结果列表（占据剩余全部高度）
         g_results = QGroupBox("搜索结果（勾选要下载的视频）")
         r = QVBoxLayout(g_results)
+        r.setContentsMargins(6, 4, 6, 4)
+        r.setSpacing(4)
         self.table = QTableWidget(0, 9)
         self.table.setHorizontalHeaderLabels(["选", "标题", "频道", "上传时间", "时长", "观看数", "状态", "清晰度/预估大小*", "链接"])
         self.table.setToolTip(
@@ -500,11 +527,14 @@ class MainWindow(QMainWindow):
         self.lbl_probe.setStyleSheet("color: #888; font-size: 11px;")
         probe_row.addWidget(self.lbl_probe, 1)
         r.addLayout(probe_row)
-        lay.addWidget(g_results)
+        lay.addWidget(g_results, 1)
 
-        # 下载控制
+        # 下载控制（两行；结果列表占满剩余高度）
         g_dl = QGroupBox("下载设置与进度")
         d = QGridLayout(g_dl)
+        d.setContentsMargins(8, 4, 8, 4)
+        d.setHorizontalSpacing(6)
+        d.setVerticalSpacing(3)
         d.addWidget(QLabel("清晰度:"), 0, 0)
         self.cb_quality = QComboBox()
         self.cb_quality.setMinimumWidth(270)
@@ -529,13 +559,14 @@ class MainWindow(QMainWindow):
         self.btn_download.clicked.connect(self.do_download)
         d.addWidget(self.btn_download, 0, 4)
         self.btn_queue = QPushButton("查看下载队列")
+        self.btn_queue.setMinimumWidth(118)
         self.btn_queue.setToolTip("打开非模态窗口，实时查看本次/最近一次批量下载的队列：\n"
                                   "每项的等待 / 下载中 / 成功 / 失败状态、进度、画质与说明。")
         self.btn_queue.clicked.connect(self.show_download_queue)
         d.addWidget(self.btn_queue, 0, 5)
         retry_box = QHBoxLayout()
         retry_box.setContentsMargins(0, 0, 0, 0)
-        retry_box.setSpacing(4)
+        retry_box.setSpacing(3)
         lbl_retry = QLabel("中断重试:")
         lbl_retry.setToolTip("网络中断/超时/SSL 错误时的自动重试总次数（默认 5 次，可设 1~10 次）；\n"
                              "重试会复用已下载的 .part 文件继续断点续传。")
@@ -544,20 +575,27 @@ class MainWindow(QMainWindow):
         self.sp_retries.setRange(1, 10)
         self.sp_retries.setValue(5)
         self.sp_retries.setSuffix(" 次")
-        self.sp_retries.setMaximumWidth(78)
+        self.sp_retries.setMaximumWidth(72)
         self.sp_retries.setToolTip("下载因网络中断/超时/SSL 错误失败时，自动重试的总尝试次数（默认 5 次，最多 10 次）。\n"
                                    "已有的 .part 分片文件会在重试时继续续传。")
         retry_box.addWidget(self.sp_retries)
-        d.addLayout(retry_box, 1, 5)
+        d.addLayout(retry_box, 1, 4)
         self.prog_download = QProgressBar()
         self.prog_download.setValue(0)
-        d.addWidget(self.prog_download, 1, 0, 1, 4)
+        d.addWidget(self.prog_download, 1, 0, 1, 3)
         self.lbl_download = QLabel("")
-        self.lbl_download.setMinimumWidth(260)
-        d.addWidget(self.lbl_download, 1, 4)
+        self.lbl_download.setMinimumWidth(170)
+        d.addWidget(self.lbl_download, 1, 3)
+        self.chk_desktop_notify = QCheckBox("桌面通知")
+        self.chk_desktop_notify.setChecked(True)
+        self.chk_desktop_notify.setToolTip(
+            "开启时：下载/上传成功或失败、字幕补传结果会在屏幕右下角弹出通知卡片（跟随浅色/深色主题，不抢焦点）。\n"
+            "关闭后不再弹出桌面通知，任务结果仍会显示在状态栏、日志窗口和永久记录里。\n"
+            "默认开启；开关状态保存在 data/config.json，下次打开软件自动恢复。")
+        self.chk_desktop_notify.toggled.connect(self._on_desktop_notify_toggled)
+        d.addWidget(self.chk_desktop_notify, 1, 5)
         lay.addWidget(g_dl)
 
-        lay.setStretch(2, 1)
         return w
 
     # ---------- 标签页 2：上传 ----------
@@ -889,7 +927,7 @@ class MainWindow(QMainWindow):
         btn_export = QPushButton("导出 CSV...")
         btn_export.clicked.connect(self.export_csv)
         hbtns.addWidget(btn_export)
-        hbtns.addWidget(QLabel("记录文件: data/history.db 与 data/history.csv（选中行可删除，失败记录右键可重新下载/重新上传，CSV 自动同步）"))
+        hbtns.addWidget(QLabel("记录文件: data/history.db 与 data/history.csv（选中行可删除；右键：失败重试 / 复制或打开 YouTube、Bilibili 地址 / 复制本地路径 / 打开所在文件夹，CSV 自动同步）"))
         hbtns.addStretch()
         h.addLayout(hbtns)
         lay.addWidget(g_hist, 1)
@@ -1014,6 +1052,7 @@ class MainWindow(QMainWindow):
         self.chk_no_proxy.setChecked(no_proxy)
         self.on_no_proxy_toggled(no_proxy)
         self.ed_keyword.setText(c.get("keyword", "d2r speedrun"))
+        self.ed_channel.setText(c.get("channel", ""))
         self.sp_count.setValue(int(c.get("count", 20) or 20))
         self.ed_date.setText(c.get("date_filter", ""))
         self.ed_save_dir.setText(c.get("save_dir", ""))
@@ -1052,11 +1091,24 @@ class MainWindow(QMainWindow):
                 self.cb_tid.setCurrentIndex(idx)
         except Exception:
             pass
+        notify_on = str(c.get("desktop_notify", "true")).lower() not in ("0", "false", "no", "off")
+        self.chk_desktop_notify.blockSignals(True)
+        self.chk_desktop_notify.setChecked(notify_on)
+        self.chk_desktop_notify.blockSignals(False)
+
+    def _on_desktop_notify_toggled(self, on):
+        """桌面通知开关切换后立即保存配置（下次打开软件恢复）。"""
+        self._save_config()
+        try:
+            self.log("桌面通知已%s（下次打开软件保持此设置）" % ("开启" if on else "关闭"))
+        except Exception:
+            pass
 
     def _save_config(self):
         cfg = {
             "proxy_ip": self.ed_ip.text(), "proxy_port": self.ed_port.text(),
-            "keyword": self.ed_keyword.text(), "count": str(self.sp_count.value()),
+            "keyword": self.ed_keyword.text(), "channel": self.ed_channel.text(),
+            "count": str(self.sp_count.value()),
             "date_filter": self.ed_date.text(), "save_dir": self.ed_save_dir.text(),
             "cookie": self.ed_cookie.text(), "cookies_file": self.ed_cookies_file.text(),
             "browser": self.cb_browser.currentData() or "",
@@ -1068,6 +1120,7 @@ class MainWindow(QMainWindow):
             "tid": str(self.cb_tid.currentData() or 171),
             "no_proxy": "true" if self.chk_no_proxy.isChecked() else "false",
             "download_retries": str(self.sp_retries.value()),
+            "desktop_notify": "true" if self.chk_desktop_notify.isChecked() else "false",
         }
         self.cfg_store.save(cfg)
         self.cfg = cfg
@@ -1127,7 +1180,7 @@ class MainWindow(QMainWindow):
                 entry = status.setdefault(vid, {"downloaded": False, "uploaded": False, "bvid": ""})
                 if "下载" in action and "上传" not in action and (r[3] or "") == "成功":
                     entry["downloaded"] = True
-                if "上传" in action and (r[3] or "") == "成功":
+                if "上传" in action and "字幕" not in action and (r[3] or "") == "成功":
                     entry["uploaded"] = True
                     bvid = (r[8] or "").strip()
                     if bvid:
@@ -1395,9 +1448,12 @@ class MainWindow(QMainWindow):
     def desktop_notify(self, title, message, level="info"):
         """桌面通知：程序自绘右下角弹窗（不依赖 Windows 通知开关/托盘气泡，不抢焦点）。
 
+        可在「下载设置与进度」里用「桌面通知」复选框关闭（默认开启，配置持久化到 config.json）。
         点击弹窗会显示主窗口并让它关闭；失败时再退回托盘气泡。
         level: info / success / warn / error（影响色条与停留时长）。
         """
+        if hasattr(self, "chk_desktop_notify") and not self.chk_desktop_notify.isChecked():
+            return False
         text = str(message or "")
         try:
             self._toasts.show(
@@ -1869,9 +1925,18 @@ class MainWindow(QMainWindow):
     def do_search(self):
         self.begin_log_group("搜索 YouTube 视频")
         keyword = self.ed_keyword.text().strip()
-        if not keyword:
-            self.notify("请输入搜索关键词", "warn")
+        channel = self.ed_channel.text().strip()
+        if not keyword and not channel:
+            self.notify("请输入搜索关键词 / 粘贴 YouTube 视频地址，或填写限定频道", "warn")
             return
+        ref = parse_video_ref(keyword)
+        if ref:
+            self.log("检测到 YouTube 视频地址（视频ID: %s），直接加入搜索结果，不执行关键词搜索" % ref["id"])
+            if channel:
+                self.log("已粘贴视频地址，忽略「限定频道」输入: %s" % channel)
+            channel = ""
+        elif channel:
+            self.log("限定频道搜索: 频道输入「%s」（关键词: %s）" % (channel, keyword or "（空，列出频道最新视频）"))
         proxy = self.current_proxy()
         self.btn_search.setEnabled(False)
         self.btn_search.setText("搜索中...")
@@ -1879,7 +1944,7 @@ class MainWindow(QMainWindow):
 
         browser = self.current_browser()
         w = SearchWorker(keyword, self.sp_count.value(), self.ed_date.text().strip(),
-                         proxy, self.current_cookie_file(), browser)
+                         proxy, self.current_cookie_file(), browser, channel=channel)
         w.log.connect(self.log)
         w.done.connect(self.on_search_done)
         w.failed.connect(self.on_worker_failed)
@@ -1902,6 +1967,7 @@ class MainWindow(QMainWindow):
             payload = {
                 "saved_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                 "keyword": self.ed_keyword.text().strip(),
+                "channel": self.ed_channel.text().strip(),
                 "date_filter": self.ed_date.text().strip(),
                 "results": items,
             }
@@ -1924,6 +1990,8 @@ class MainWindow(QMainWindow):
             results = payload.get("results") or []
             if not results:
                 return
+            if "channel" in payload and hasattr(self, "ed_channel"):
+                self.ed_channel.setText(payload.get("channel") or "")
             self._render_search_results(results)
             self.log("已恢复上次搜索结果 %d 条（保存于 %s）" % (
                 len(results), payload.get("saved_at", "未知")))
@@ -2630,16 +2698,25 @@ class MainWindow(QMainWindow):
         msg = res.get("msg", "")
         bvid = res.get("bvid") or e.get("bvid", "")
         if res.get("pending"):
-            # 稿件还在审核中：加入待补传队列，审核通过后自动重试
+            # 稿件还在审核中/等待定时发布：加入待补传队列，结束后自动重试
             srt = res.get("path") or ""
+            existing = self._find_pending_task(bvid, srt)
+            hid = None
+            if existing and existing.get("history_id"):
+                hid = existing["history_id"]
+                self.history.update_record(
+                    hid, status="等待", detail=msg,
+                    ts=datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+            else:
+                hid = self.history.add("上传字幕/B站", "等待", e.get("video_id", ""), e.get("title", ""),
+                                       e.get("url", ""), e.get("local_path", ""), bvid=bvid,
+                                       detail=msg, channel=e.get("channel", ""))
             self._enqueue_pending_subtitle(
                 bvid, srt, res.get("lan", ""), title=e.get("title", ""),
                 video_id=e.get("video_id", ""), url=e.get("url", ""),
                 local_path=e.get("local_path", ""), channel=e.get("channel", ""),
-                lan_doc=res.get("lan_doc", ""), reason=res.get("state_desc", "") or msg)
-            self.history.add("上传字幕/B站", "等待", e.get("video_id", ""), e.get("title", ""),
-                             e.get("url", ""), e.get("local_path", ""), bvid=bvid,
-                             detail=msg, channel=e.get("channel", ""))
+                lan_doc=res.get("lan_doc", ""), reason=res.get("state_desc", "") or msg,
+                history_id=hid)
             self._refresh_history()
             self.log("补传字幕待稿件审核通过后自动上传: " + msg)
             self.notify("字幕暂不能上传（%s），已加入自动补传队列，审核通过后会自动上传" % msg, "warn")
@@ -2683,9 +2760,27 @@ class MainWindow(QMainWindow):
                             dropped += 1
         except Exception as e:
             self.log("读取待补传字幕队列失败: %s" % e, "warn")
+        # 旧队列任务没有记录 history_id：按 bvid 找到对应的「等待」字幕记录并绑定，
+        # 这样完成/失败时可以原地更新那一条记录，不再残留一条永远「等待」的记录。
+        backfilled = False
+        try:
+            hist_rows = self.history.query_with_id(limit=100000)
+        except Exception:
+            hist_rows = []
+        for t in tasks:
+            if t.get("history_id"):
+                continue
+            bvid = (t.get("bvid") or "").strip()
+            for r in hist_rows:
+                action = r[2] or ""
+                if "字幕" in action and "上传" in action and (r[8] or "") == bvid and (r[3] or "") == "等待":
+                    t["history_id"] = r[0]
+                    backfilled = True
+                    break
         self._pending_tasks = tasks
-        if dropped:
+        if dropped or backfilled:
             self._save_pending_tasks()
+        if dropped:
             self.log("待补传字幕队列中有 %d 个任务因字幕文件已不存在被丢弃" % dropped, "warn")
         if tasks:
             self.log("发现 %d 个待补传字幕任务（稿件审核通过后会自动上传字幕）" % len(tasks))
@@ -2714,7 +2809,8 @@ class MainWindow(QMainWindow):
                                        os.path.abspath(t.get("subtitle_path", "")) == want_p)]
 
     def _enqueue_pending_subtitle(self, bvid, subtitle_path, lan="", title="", video_id="",
-                                  url="", local_path="", channel="", lan_doc="", reason=""):
+                                  url="", local_path="", channel="", lan_doc="", reason="",
+                                  history_id=None):
         """字幕因稿件未过审不能立即上传时，加入待补传队列（持久化到 data/pending_subtitles.json）。"""
         bvid = (bvid or "").strip()
         srt = (subtitle_path or "").strip()
@@ -2724,6 +2820,8 @@ class MainWindow(QMainWindow):
         now = time.time()
         if existing:
             existing["next_check"] = now + 20
+            if history_id:
+                existing["history_id"] = history_id
             self._save_pending_tasks()
             return existing
         lan = (lan or "").strip() or detect_subtitle_lan(srt)
@@ -2733,13 +2831,41 @@ class MainWindow(QMainWindow):
             "title": title or "", "video_id": video_id or "", "url": url or "",
             "local_path": local_path or "", "channel": channel or "",
             "created_ts": now, "next_check": now + 20, "attempts": 0,
-            "last_state": reason or "",
+            "last_state": reason or "", "history_id": history_id,
         }
         self._pending_tasks.append(task)
         self._save_pending_tasks()
         self.log("字幕已加入自动补传队列: BV %s ← %s（%s）；稿件审核通过后将自动上传字幕"
                  % (bvid, os.path.basename(srt), task["lan_doc"]))
         return task
+
+    def _resolve_pending_history(self, task, status, detail):
+        """待补传任务结束（成功/完成/失败）时：优先原地更新原「等待」记录，找不到才新增。"""
+        hid = task.get("history_id")
+        ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        if hid:
+            try:
+                if self.history.update_record(hid, status=status, detail=detail, ts=ts):
+                    return True
+            except Exception as e:
+                self.log("更新待补传字幕记录失败（改为新增记录）: %s" % e, "warn")
+        title = task.get("title") or task.get("video_id") or task.get("bvid") or "视频"
+        self.history.add("上传字幕/B站", status, task.get("video_id", ""), title,
+                         task.get("url", ""), task.get("local_path", ""),
+                         bvid=task.get("bvid", ""), detail=detail,
+                         channel=task.get("channel", ""))
+        return False
+
+    def _update_pending_wait_detail(self, task, detail):
+        """稿件还在等待时，更新原「等待」记录的详情（例如审核中 → 通过审核，等待发布）。"""
+        hid = task.get("history_id")
+        if hid:
+            try:
+                self.history.update_record(hid, detail=detail)
+                return
+            except Exception:
+                pass
+        self._resolve_pending_history(task, "等待", detail)
 
     def _poll_pending_subtitles(self):
         if self._pending_polling or not getattr(self, "_pending_tasks", None):
@@ -2763,9 +2889,7 @@ class MainWindow(QMainWindow):
     def _pending_terminal_fail(self, task, msg):
         title = task.get("title") or task.get("video_id") or task.get("bvid") or "视频"
         bvid = task.get("bvid", "")
-        self.history.add("上传字幕/B站", "失败", task.get("video_id", ""), title,
-                         task.get("url", ""), task.get("local_path", ""), bvid=bvid,
-                         detail=msg, channel=task.get("channel", ""))
+        self._resolve_pending_history(task, "失败", msg)
         self.log("字幕自动补传失败: 《%s》 BV %s %s" % (title[:30], bvid, msg), "error")
         self.notify("字幕自动补传失败: 《%s》 BV %s %s" % (title[:24], bvid, msg), "error")
         self.desktop_notify("字幕上传失败", "《%s》\nBV号: %s\n%s" % (title, bvid, str(msg)[:200]), "error")
@@ -2785,13 +2909,20 @@ class MainWindow(QMainWindow):
             title = cur.get("title") or cur.get("video_id") or bvid or "视频"
             if res.get("ok"):
                 self._remove_pending_task(cur)
-                self.history.add("上传字幕/B站", "成功", cur.get("video_id", ""), title,
-                                 cur.get("url", ""), cur.get("local_path", ""), bvid=bvid,
-                                 detail=res.get("msg", ""), channel=cur.get("channel", ""))
-                self.log("自动补传字幕成功: 《%s》 BV %s %s" % (title[:30], bvid, res.get("msg", "")))
-                self.notify("字幕已自动补传成功: 《%s》 BV %s" % (title[:24], bvid), "success")
-                self.desktop_notify("字幕上传成功", "《%s》\nBV号: %s\n%s" % (
-                    title, bvid, res.get("msg", "")), "success")
+                status = "完成" if res.get("scheduled") else "成功"
+                detail = res.get("msg", "")
+                self._resolve_pending_history(cur, status, detail)
+                self.log("自动补传字幕%s: 《%s》 BV %s %s" % (
+                    "完成（等待定时开放浏览）" if res.get("scheduled") else "成功",
+                    title[:30], bvid, detail))
+                if res.get("scheduled"):
+                    self.notify("字幕已上传完成，等待定时开放浏览: 《%s》 BV %s" % (title[:24], bvid), "success")
+                    self.desktop_notify("字幕已上传（等待开放）", "《%s》\nBV号: %s\n%s" % (
+                        title, bvid, detail), "success")
+                else:
+                    self.notify("字幕已自动补传成功: 《%s》 BV %s" % (title[:24], bvid), "success")
+                    self.desktop_notify("字幕上传成功", "《%s》\nBV号: %s\n%s" % (
+                        title, bvid, detail), "success")
                 changed = True
                 need_refresh = True
                 continue
@@ -2801,14 +2932,26 @@ class MainWindow(QMainWindow):
                 wait = delays[min(cur["attempts"] - 1, len(delays) - 1)]
                 cur["next_check"] = now + wait
                 state_desc = res.get("state_desc") or ""
+                scheduled = bool(res.get("scheduled"))
+                dtime = float(res.get("dtime") or 0)
                 if state_desc and state_desc != cur.get("last_state"):
                     cur["last_state"] = state_desc
-                    self.log("字幕待补传: 《%s》 BV %s 稿件状态: %s（审核通过后自动上传字幕）"
-                             % (title[:30], bvid, state_desc))
+                    wait_detail = res.get("msg") or ("稿件状态：%s" % state_desc)
+                    self._update_pending_wait_detail(cur, wait_detail)
+                    self.log("字幕待补传: 《%s》 BV %s 稿件状态: %s（%s）"
+                             % (title[:30], bvid, state_desc,
+                                "等待定时开放浏览" if scheduled else "审核通过后自动上传字幕"))
+                    need_refresh = True
                 changed = True
-                if now - float(cur.get("created_ts") or now) > 24 * 3600:
+                # 定时发布稿件可能排在 15 天内的未来时间：等待期按定时时间放宽，不因 24h 被误判超时
+                created = float(cur.get("created_ts") or now)
+                if scheduled:
+                    expire = max(24 * 3600, (dtime - created + 24 * 3600) if dtime else 15 * 24 * 3600)
+                else:
+                    expire = 24 * 3600
+                if now - created > expire:
                     self._remove_pending_task(cur)
-                    self._pending_terminal_fail(cur, "等待稿件审核超过24小时，字幕未自动上传: %s"
+                    self._pending_terminal_fail(cur, "等待稿件审核/定时开放超过时限，字幕未自动上传: %s"
                                                % (res.get("msg") or state_desc))
                     need_refresh = True
                 continue
@@ -2973,15 +3116,15 @@ class MainWindow(QMainWindow):
                 smsg = sub.get("msg") or "稿件审核中，暂不能绑定字幕"
                 state_desc = sub.get("state_desc") or "审核中"
                 srt = sub.get("path") or ""
+                hid = self.history.add("上传字幕/B站", "等待", data.get("id", ""), title,
+                                       data.get("url", ""), data["path"], bvid=bvid,
+                                       detail=smsg, channel=data.get("channel", ""))
                 task = self._enqueue_pending_subtitle(
                     bvid, srt, sub.get("lan", ""), title=title,
                     video_id=data.get("id", ""), url=data.get("url", ""),
                     local_path=data["path"], channel=data.get("channel", ""),
-                    lan_doc=sub.get("lan_doc", ""), reason=state_desc)
+                    lan_doc=sub.get("lan_doc", ""), reason=state_desc, history_id=hid)
                 if task:
-                    self.history.add("上传字幕/B站", "等待", data.get("id", ""), title,
-                                     data.get("url", ""), data["path"], bvid=bvid,
-                                     detail=smsg, channel=data.get("channel", ""))
                     self.log("字幕待补传: " + smsg)
                     sub_note = "；字幕：稿件%s，通过审核后自动补传" % state_desc
                 else:
@@ -3089,7 +3232,7 @@ class MainWindow(QMainWindow):
             for j, val in enumerate(display):
                 color = None
                 if j == 2:
-                    if val == "成功":
+                    if val in ("成功", "完成"):
                         color = QColor("green")
                     elif val == "等待":
                         color = QColor("#B7791F")
@@ -3126,6 +3269,79 @@ class MainWindow(QMainWindow):
         a = rec.get("action") or ""
         return "上传" in a and "字幕" in a and (rec.get("status") or "") == "失败"
 
+    def _history_links(self, rec):
+        """取一条永久记录里可用的链接/路径：YouTube 地址、本地路径、B站地址。"""
+        url = (rec.get("url") or "").strip()
+        if not url and (rec.get("video_id") or "").strip():
+            url = "https://www.youtube.com/watch?v=" + rec["video_id"].strip()
+        path = (rec.get("local_path") or "").strip()
+        bvid = (rec.get("bvid") or "").strip()
+        bi_url = ("https://www.bilibili.com/video/%s" % bvid) if bvid else ""
+        return url, path, bi_url
+
+    def _open_local_folder(self, path):
+        """在资源管理器中打开本地文件所在文件夹（文件存在时顺便选中该文件）。"""
+        path = os.path.abspath((path or "").strip())
+        if not path:
+            return False
+        try:
+            if os.name == "nt":
+                if os.path.isfile(path):
+                    subprocess.Popen('explorer /select,"%s"' % os.path.normpath(path))
+                    target = os.path.dirname(path)
+                elif os.path.isdir(path):
+                    os.startfile(path)
+                    target = path
+                elif os.path.isdir(os.path.dirname(path)):
+                    target = os.path.dirname(path)
+                    os.startfile(target)
+                else:
+                    self.notify("本地路径不存在（文件/文件夹可能已被删除或移动）: %s" % path, "warn")
+                    return False
+            else:
+                target = os.path.dirname(path) if os.path.isfile(path) else path
+                if not os.path.exists(target):
+                    self.notify("本地路径不存在: %s" % path, "warn")
+                    return False
+                webbrowser.open("file://" + target)
+            self.notify("已打开所在文件夹: %s" % target)
+            return True
+        except Exception as e:
+            self.notify("打开文件夹失败: %s" % e, "error")
+            return False
+
+    def _handle_history_link_action(self, chosen, acts, url, path, bi_url):
+        """处理永久记录右键菜单里复制/打开的菜单项；命中返回 True。"""
+        if not chosen or not acts:
+            return False
+        clip = QApplication.clipboard()
+        if chosen == acts.get("copy_yt"):
+            clip.setText(url)
+            self.notify("已复制 YouTube 地址")
+            return True
+        if chosen == acts.get("open_yt"):
+            webbrowser.open(url)
+            self.log("已在浏览器打开 YouTube 地址: " + url)
+            self.notify("已在浏览器打开 YouTube 地址")
+            return True
+        if chosen == acts.get("copy_path"):
+            clip.setText(path)
+            self.notify("已复制本地路径")
+            return True
+        if chosen == acts.get("open_dir"):
+            self._open_local_folder(path)
+            return True
+        if chosen == acts.get("copy_bi"):
+            clip.setText(bi_url)
+            self.notify("已复制Bilibili地址: %s" % bi_url)
+            return True
+        if chosen == acts.get("open_bi"):
+            webbrowser.open(bi_url)
+            self.log("已在浏览器打开B站地址: " + bi_url)
+            self.notify("已在浏览器打开B站地址: " + bi_url)
+            return True
+        return False
+
     def show_history_context_menu(self, pos):
         item = self.tbl_history.itemAt(pos)
         if item is None:
@@ -3140,7 +3356,7 @@ class MainWindow(QMainWindow):
             sel_rows = [row]
         sel_recs = [self._history_row_dict(r) for r in sel_rows if 0 <= r < len(rows)]
         menu = QMenu(self)
-        acts = []
+        retry_acts = []
         if self._is_failed_download(clicked):
             dl = [r for r in sel_recs if self._is_failed_download(r)]
             if clicked not in dl:
@@ -3150,11 +3366,11 @@ class MainWindow(QMainWindow):
             else:
                 act = menu.addAction("重新下载该视频（失败任务重试）")
             act.triggered.connect(lambda *_, rs=dl: self._retry_download_records(rs))
-            acts.append(act)
+            retry_acts.append(act)
         if self._is_failed_video_upload(clicked):
             act = menu.addAction("重新上传该视频（使用当时保存的投稿设置）")
             act.triggered.connect(lambda *_, rec=clicked: self._retry_upload_record(rec))
-            acts.append(act)
+            retry_acts.append(act)
         if self._is_failed_subtitle(clicked):
             rec = clicked
             path = (rec.get("local_path") or "").strip()
@@ -3164,17 +3380,35 @@ class MainWindow(QMainWindow):
                 act1.setEnabled(False)
                 act1.setToolTip("未找到视频旁同名 .srt 字幕，或该记录没有 BV 号；可改用下面「选择字幕文件」")
             act1.triggered.connect(lambda *_, r=rec, s=srt: self._retry_subtitle_record(r, srt_path=s))
-            acts.append(act1)
+            retry_acts.append(act1)
             act2 = menu.addAction("选择字幕文件重新上传字幕...")
             if not (rec.get("bvid") or "").strip():
                 act2.setEnabled(False)
                 act2.setToolTip("该记录没有 BV 号，无法补传字幕")
             act2.triggered.connect(lambda *_, r=rec: self._retry_subtitle_record(r, pick=True))
-            acts.append(act2)
-        if not acts:
-            act = menu.addAction("仅「失败」的下载/上传记录支持右键重试")
+            retry_acts.append(act2)
+
+        # 通用：复制/打开 YouTube 地址、本地路径、Bilibili 地址（按条目实际有的字段显示）
+        url, path, bi_url = self._history_links(clicked)
+        link_acts = {}
+        if retry_acts:
+            menu.addSeparator()
+        if url:
+            link_acts["copy_yt"] = menu.addAction("复制 YouTube 地址")
+            link_acts["open_yt"] = menu.addAction("在浏览器打开 YouTube 地址")
+        if path:
+            link_acts["copy_path"] = menu.addAction("复制本地路径")
+            link_acts["open_dir"] = menu.addAction("打开所在文件夹")
+        if bi_url:
+            link_acts["copy_bi"] = menu.addAction("复制 Bilibili 地址")
+            link_acts["open_bi"] = menu.addAction("在浏览器打开 Bilibili 地址")
+        if not retry_acts and not link_acts:
+            act = menu.addAction("该记录没有可重试的失败任务，也没有可复制的地址/路径")
             act.setEnabled(False)
-        menu.exec(self.tbl_history.viewport().mapToGlobal(pos))
+        chosen = menu.exec(self.tbl_history.viewport().mapToGlobal(pos))
+        if chosen is None:
+            return
+        self._handle_history_link_action(chosen, link_acts, url, path, bi_url)
 
     def _retry_download_records(self, records):
         """永久记录右键：重新下载失败任务（支持多选；沿用「① 搜索与下载」当前设置）。"""

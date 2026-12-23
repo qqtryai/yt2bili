@@ -246,14 +246,301 @@ def friendly_error(err):
     return raw[:400]
 
 
+_YT_URL_RE = re.compile(
+    r"(?:(?:https?://)?(?:www\.|m\.|music\.)?(?:youtube\.com|youtu\.be)/[^\s<>\"']+)",
+    re.I,
+)
+_VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
+
+
+def parse_video_ref(text):
+    """识别输入文本里的 YouTube 视频地址，返回 {'id','url'}；不是视频地址则返回 None。
+
+    支持：带/不带 http(s)://、www./m./music. 子域、youtu.be、watch?v=、
+    shorts/live/embed/v 路径、分享文案里夹带的链接、attribution_link 跳转链接。
+    """
+    raw = str(text or "").strip()
+    if not raw:
+        return None
+    m = _YT_URL_RE.search(raw)
+    if not m:
+        return None
+    url = m.group(0).rstrip(").,;!?，。；）】』\"'")
+    if not re.match(r"^https?://", url, re.I):
+        url = "https://" + url
+    try:
+        p = urllib.parse.urlparse(url)
+    except Exception:
+        return None
+    host = (p.netloc or "").lower()
+    path = p.path or ""
+    vid = ""
+    if "youtu.be" in host:
+        seg = [x for x in path.split("/") if x]
+        vid = seg[0] if seg else ""
+    elif path.startswith("/attribution_link"):
+        qs = urllib.parse.parse_qs(p.query)
+        u = (qs.get("u") or [""])[0]
+        if u:
+            return parse_video_ref(urllib.parse.unquote(u))
+    else:
+        qs = urllib.parse.parse_qs(p.query)
+        v = (qs.get("v") or [""])[0]
+        if v:
+            vid = v
+        else:
+            parts = [x for x in path.split("/") if x]
+            if len(parts) >= 2 and parts[0] in ("shorts", "live", "embed", "v"):
+                vid = parts[1]
+    vid = vid.strip()
+    if not _VIDEO_ID_RE.match(vid):
+        return None
+    return {"id": vid, "url": "https://www.youtube.com/watch?v=" + vid}
+
+
+def _search_opts(proxy=None, limit=20):
+    opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "skip_download": True,
+        "extract_flat": True,
+        "playlistend": limit + 10,
+        "socket_timeout": 15,
+        "retries": 1,
+        # android 客户端可降低数据中心 IP 触发 bot 验证的概率
+        "extractor_args": {"youtube": {"player_client": ["android"]}},
+    }
+    if proxy:
+        opts["proxy"] = proxy
+    # 注意：搜索不传 cookiefile / cookiesfrombrowser（快速搜索本身不需要登录）。
+    return opts
+
+
+def fetch_video_entry(ref, proxy=None, cookies_file=None, cookies_from_browser=None, on_log=None):
+    """粘贴视频地址时：直接读取这一条视频的信息并返回单条搜索结果。
+
+    读取详情失败（网络/风控/需要登录等）时仍返回最小条目（ID+地址），用户可直接勾选下载。
+    """
+    vid = (ref or {}).get("id") or ""
+    url = (ref or {}).get("url") or ("https://www.youtube.com/watch?v=" + vid)
+    if on_log:
+        on_log("检测到 YouTube 视频地址（视频ID: %s），直接读取该视频信息，不执行关键词搜索" % vid)
+    opts = {
+        "quiet": True, "no_warnings": True, "skip_download": True,
+        "noplaylist": True, "socket_timeout": 15, "retries": 1, "extractor_retries": 1,
+    }
+    if proxy:
+        opts["proxy"] = proxy
+    _auth_opts(opts, cookies_file, cookies_from_browser)
+    _js_runtime_opts(opts)
+    info = None
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            _log_cookie_status(ydl, on_log)
+            info = ydl.extract_info(url, download=False)
+    except Exception as e:
+        msg = friendly_error(e)
+        if on_log:
+            on_log("读取该视频信息失败（%s）；仍把视频地址加入搜索结果，可直接勾选下载" % msg[:160])
+    if info:
+        raw = str(info.get("upload_date") or "")
+        d = {
+            "id": info.get("id") or vid,
+            "title": info.get("title") or vid,
+            "channel": info.get("channel") or info.get("uploader") or "-",
+            "upload_date": _fmt_date(raw) if raw else "—",
+            "upload_date_raw": raw,
+            "date_status": "ok" if raw else "quick_mode",
+            "duration": _fmt_duration(info.get("duration")),
+            "duration_sec": _safe_int(info.get("duration")),
+            "view_count": _safe_int(info.get("view_count")),
+            "url": "https://www.youtube.com/watch?v=" + (info.get("id") or vid),
+            "description": info.get("description") or "",
+            "_checked": True,
+            "_pasted_url": True,
+        }
+        if on_log:
+            on_log("已加入视频: %s | 频道: %s | 时长: %s" % (
+                str(d["title"])[:60], d["channel"], d["duration"]))
+        return [d]
+    return [{
+        "id": vid,
+        "title": "(YouTube 视频) " + vid,
+        "channel": "-",
+        "upload_date": "—", "upload_date_raw": "", "date_status": "quick_mode",
+        "duration": "-", "duration_sec": 0, "view_count": 0,
+        "url": url, "description": "", "_checked": True, "_pasted_url": True,
+    }]
+
+
+def _clean_channel_base(text):
+    """把 @handle / 频道ID / 频道主页链接整理成频道基地址；纯频道名返回空串。"""
+    t = str(text or "").strip()
+    if not t:
+        return ""
+    if t.startswith("@"):
+        return "https://www.youtube.com/" + t.split("/")[0].split("?")[0]
+    if re.match(r"^UC[A-Za-z0-9_-]{22}$", t):
+        return "https://www.youtube.com/channel/" + t
+    if "youtube.com" in t or "youtu.be" in t:
+        u = t if re.match(r"^https?://", t, re.I) else "https://" + t
+        try:
+            p = urllib.parse.urlparse(u)
+        except Exception:
+            return ""
+        parts = [x for x in p.path.split("/") if x]
+        if not parts:
+            return ""
+        if parts[0] == "channel" and len(parts) >= 2:
+            return "https://www.youtube.com/channel/" + parts[1]
+        if parts[0].startswith("@"):
+            return "https://www.youtube.com/" + parts[0]
+        if parts[0] in ("c", "user") and len(parts) >= 2:
+            return "https://www.youtube.com/%s/%s" % (parts[0], parts[1])
+    return ""
+
+
+def resolve_channel_base(channel, proxy=None, on_log=None):
+    """把用户输入的频道（频道名 / @handle / 频道链接 / UC 开头的频道ID）解析为频道主页地址。
+
+    频道名走 YouTube 搜索的「频道」类型过滤（sp=EgIQAg%3D%3D），优先选名称完全匹配的频道。
+    返回 (频道基地址, 频道显示名)。
+    """
+    base = _clean_channel_base(channel)
+    if base:
+        return base, str(channel or "").strip()
+    name = str(channel or "").strip()
+    if on_log:
+        on_log("正在按频道名查找频道: %s ..." % name)
+    query = ("https://www.youtube.com/results?search_query=%s&sp=EgIQAg%%3D%%3D"
+             % urllib.parse.quote_plus(name))
+    opts = {
+        "quiet": True, "no_warnings": True, "skip_download": True,
+        "extract_flat": True, "playlistend": 10, "socket_timeout": 15, "retries": 1,
+        "extractor_args": {"youtube": {"player_client": ["android"]}},
+    }
+    if proxy:
+        opts["proxy"] = proxy
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(query, download=False)
+    except Exception as e:
+        raise RuntimeError(friendly_error(e)) from e
+    cands = []
+    for e in (info or {}).get("entries") or []:
+        if not e:
+            continue
+        url = str(e.get("url") or e.get("webpage_url") or "")
+        cid = str(e.get("channel_id") or e.get("id") or "")
+        title = str(e.get("title") or e.get("channel") or "")
+        cu = ""
+        if re.match(r"^UC[A-Za-z0-9_-]{22}$", cid):
+            cu = "https://www.youtube.com/channel/" + cid
+        else:
+            cu = _clean_channel_base(url)
+        if not cu:
+            continue
+        if not any(c[1] == cu for c in cands):
+            cands.append((title, cu, cid))
+    if not cands:
+        raise RuntimeError("没有找到名为「%s」的 YouTube 频道；请改填 @handle、频道主页链接或 UC 开头的频道ID" % name)
+    want = name.lstrip("@").casefold()
+    exact = [c for c in cands if (c[0] or "").strip().casefold() == want]
+    pick = exact[0] if exact else cands[0]
+    if on_log:
+        if len(cands) > 1 and not exact:
+            on_log("频道名「%s」有 %d 个同名/相近候选，选用第一个「%s」(%s)；如不是目标频道请改填 @handle 或频道链接"
+                   % (name, len(cands), pick[0], pick[1]))
+        else:
+            on_log("频道名「%s」解析为「%s」(%s)" % (name, pick[0], pick[1]))
+    return pick[1], pick[0]
+
+
+def search_channel_videos(keyword, channel, limit=20, date_text="", proxy=None,
+                          cookies_file=None, cookies_from_browser=None, on_log=None):
+    """限定频道搜索：在指定频道的「频道内搜索」页里搜索关键词；关键词为空则列出频道最新视频。"""
+    limit = max(1, min(int(limit), 200))
+    base, ch_name = resolve_channel_base(channel, proxy, on_log)
+    kw = str(keyword or "").strip()
+    if kw:
+        target = base.rstrip("/") + "/search?query=" + urllib.parse.quote_plus(kw)
+        if on_log:
+            on_log("限定频道搜索: 频道 %s 内搜索关键词「%s」（候选池为该频道视频）" % (base, kw))
+    else:
+        target = base.rstrip("/") + "/videos"
+        if on_log:
+            on_log("未填关键词：列出频道 %s 的最新视频" % base)
+    if str(date_text or "").strip() and on_log:
+        on_log("提示：限定频道搜索使用频道的搜索结果页，不支持时间过滤器，已忽略时间条件")
+    opts = _search_opts(proxy, limit)
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(target, download=False)
+    except Exception as e:
+        msg = str(e).strip() or type(e).__name__
+        if on_log:
+            on_log("受限频道搜索请求失败: %s" % msg[:200])
+        raise RuntimeError(friendly_error(e)) from e
+    entries = (info or {}).get("entries") or []
+    fallback_ch = (info or {}).get("channel") or (info or {}).get("uploader") or ch_name or "-"
+    if on_log:
+        on_log("频道页返回 %d 条，正在过滤/整理..." % len(entries))
+    results = []
+    for e in entries:
+        if not e:
+            continue
+        if str(e.get("ie_key") or "") == "YoutubeTab":
+            continue
+        vid = str(e.get("id") or "")
+        url_lower = str(e.get("url") or e.get("webpage_url") or "").lower()
+        if ("/playlist?list=" in url_lower or "/channel/" in url_lower
+                or "/@" in url_lower or not _VIDEO_ID_RE.match(vid)):
+            continue
+        raw = str(e.get("upload_date") or "")
+        results.append({
+            "id": vid,
+            "title": e.get("title") or "(无标题)",
+            "channel": e.get("channel") or e.get("uploader") or fallback_ch,
+            "upload_date": _fmt_date(raw) if raw else "—",
+            "upload_date_raw": raw,
+            "date_status": "ok" if raw else "quick_mode",
+            "duration": _fmt_duration(e.get("duration")),
+            "duration_sec": _safe_int(e.get("duration")),
+            "view_count": _safe_int(e.get("view_count")),
+            "url": e.get("webpage_url") or ("https://www.youtube.com/watch?v=" + vid),
+            "description": e.get("description") or "",
+        })
+        if len(results) >= limit:
+            break
+    if on_log:
+        if results:
+            on_log("限定频道搜索完成，符合条件 %d 条（频道：%s）" % (len(results), fallback_ch))
+        else:
+            on_log("限定频道搜索完成，但没有符合条件的视频：请检查关键词、频道是否正确，或该频道没有匹配视频")
+    return results
+
+
 def search_videos(keyword, limit=20, date_text="", proxy=None,
-                  cookies_file=None, cookies_from_browser=None, on_log=None):
+                  cookies_file=None, cookies_from_browser=None, on_log=None,
+                  channel=""):
     """搜索 YouTube 视频，返回统一结构的视频列表。
 
+    支持：
+      - 普通关键词搜索（YouTube 搜索结果页）
+      - 限定频道搜索（channel 传频道名 / @handle / 频道链接 / UC 频道ID）
+      - 直接粘贴 YouTube 视频地址（自动识别，返回该单条视频）
     每条：dict(id,title,channel,upload_date,upload_date_raw,duration,
               view_count,url,description)
     """
     limit = max(1, min(int(limit), 200))
+    # 1) 搜索栏里粘贴了 YouTube 视频地址：直接解析为单条视频（优先于关键词/频道）
+    ref = parse_video_ref(keyword)
+    if ref:
+        return fetch_video_entry(ref, proxy, cookies_file, cookies_from_browser, on_log)
+    # 2) 填了限定频道：在该频道内搜索
+    if str(channel or "").strip():
+        return search_channel_videos(keyword, channel, limit, date_text, proxy,
+                                     cookies_file, cookies_from_browser, on_log)
     sp, sp_desc = date_to_sp(date_text)
     dateafter, datebefore, date_desc = parse_date_filter(date_text)
     filter_desc = sp_desc or date_desc

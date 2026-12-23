@@ -160,6 +160,35 @@ class HistoryStore:
             })
         return out
 
+    def update_record(self, record_id, status=None, detail=None, ts=None):
+        """更新一条永久记录的状态/详情/时间（用于「等待」任务完成后原地更新，避免残留过期的等待记录）。
+
+        传 None 的字段保持不变；更新成功后重建 CSV，返回是否命中记录。
+        """
+        if not record_id:
+            return False
+        fields, vals = [], []
+        if ts is not None:
+            fields.append("ts=?")
+            vals.append(ts)
+        if status is not None:
+            fields.append("status=?")
+            vals.append(status)
+        if detail is not None:
+            fields.append("detail=?")
+            vals.append(detail)
+        if not fields:
+            return False
+        vals.append(int(record_id))
+        with self._lock:
+            with sqlite3.connect(self.db_path) as conn:
+                cur = conn.execute("UPDATE history SET %s WHERE id=?" % ",".join(fields), vals)
+                changed = cur.rowcount > 0
+                conn.commit()
+        if changed:
+            self._rebuild_csv()
+        return changed
+
     def delete(self, record_id):
         """删除单条永久记录，并同步重建 CSV。"""
         with self._lock:
@@ -249,6 +278,7 @@ class ConfigStore:
         "proxy_ip": "127.0.0.1",
         "proxy_port": "10808",
         "keyword": "d2r speedrun",
+        "channel": "",
         "count": "20",
         "date_filter": "",
         "save_dir": "",
@@ -263,6 +293,7 @@ class ConfigStore:
         "no_proxy": "false",
         "cookie_enabled": "true",
         "download_retries": "5",
+        "desktop_notify": "true",
     }
 
     def __init__(self, directory=None):

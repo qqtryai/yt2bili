@@ -340,7 +340,7 @@ class BiliClient:
     }
 
     def _get_subtitle_target(self, bvid):
-        """按 BV 号取稿件 aid / 第一个分P的 cid / 稿件状态描述。"""
+        """按 BV 号取稿件 aid / 第一个分P的 cid / 稿件状态描述 / state / 定时发布时间 dtime。"""
         try:
             r = self.session.get("https://member.bilibili.com/x/vupre/web/archive/view",
                                  params={"bvid": bvid}, timeout=20)
@@ -362,11 +362,37 @@ class BiliClient:
             state = int(archive.get("state") or 0)
         except Exception:
             state = 0
-        return aid, cid, (archive.get("state_desc") or ""), state
+        try:
+            dtime = int(archive.get("dtime") or 0)
+        except Exception:
+            dtime = 0
+        return aid, cid, (archive.get("state_desc") or ""), state, dtime
 
     def archive_state(self, bvid):
-        """轻量查询稿件状态，返回 (state, state_desc, aid, cid)。用于待补传字幕轮询。"""
-        return self._get_subtitle_target(bvid)
+        """轻量查询稿件状态，返回 (state, state_desc, aid, cid, dtime)。
+
+        注意顺序与 _get_subtitle_target 不同：这里把 state 放第一位，方便轮询逻辑判断。
+        常见 state：0=开放浏览；-40=通过审核，等待发布（定时发布）；-30=审核中 等。
+        """
+        aid, cid, state_desc, state, dtime = self._get_subtitle_target(bvid)
+        return state, state_desc, aid, cid, dtime
+
+    @staticmethod
+    def is_scheduled_waiting(state, state_desc=""):
+        """稿件已过审但处于定时发布等待期（实测 state=-40，state_desc='通过审核，等待发布'）。"""
+        desc = state_desc or ""
+        return state == -40 or ("等待发布" in desc) or ("定时" in desc and "不" not in desc)
+
+    @staticmethod
+    def format_ts(ts):
+        """时间戳转本地时间文本，失败返回空串。"""
+        try:
+            ts = int(ts or 0)
+            if ts <= 0:
+                return ""
+            return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts))
+        except Exception:
+            return ""
 
     def _get_subtitle_state(self, cid, aid, lan):
         """查询某语言轨道最新一条字幕记录，返回 (status, subtitle_id)；没有则 (None, None)。"""
@@ -419,20 +445,29 @@ class BiliClient:
             lan = "zh"
         lan_doc = SUBTITLE_LAN_DOCS.get(lan, lan)
 
-        aid, cid, state_desc, state = self._get_subtitle_target(bvid)
+        aid, cid, state_desc, state, dtime = self._get_subtitle_target(bvid)
+        scheduled_waiting = self.is_scheduled_waiting(state, state_desc)
         size_kb = os.path.getsize(srt_path) / 1024.0
-        self._log("字幕目标: BV %s (aid=%s cid=%s) 稿件状态: %s (state=%s)" % (
-            bvid, aid, cid, state_desc or "未知", state))
-        # 实测：用网页接口新投稿的稿件在「审核中」时，B站拒绝绑定字幕（preSave 返回 -403 访问权限不足）；
-        # 必须等稿件审核通过（state=0 开放浏览）后再上传。此时不先上传文件，留待自动补传。
-        if state != 0:
+        self._log("字幕目标: BV %s (aid=%s cid=%s) 稿件状态: %s (state=%s%s)" % (
+            bvid, aid, cid, state_desc or "未知", state,
+            (", 定时发布: " + self.format_ts(dtime)) if dtime else ""))
+        # 实测：
+        #  - 稿件「审核中」（如 state=-30）时 B站拒绝为 API 投稿的稿件绑定字幕（preSave 返回 -403）；
+        #    必须等稿件审核通过后再上传。
+        #  - 定时发布的稿件通过审核后 state=-40（state_desc='通过审核，等待发布'），
+        #    此时已经过审，允许绑定字幕；上传后字幕进入平台审核/发布队列，到点开放浏览后生效。
+        if state != 0 and not scheduled_waiting:
             msg = ("稿件当前状态「%s」，B站不允许在审核中为 API 投稿的稿件绑定字幕；"
                    "将在稿件审核通过（开放浏览）后自动补传字幕" % (state_desc or ("state=%s" % state)))
             self._log("字幕暂不可上传: " + msg)
             return {"ok": False, "pending": True, "msg": msg, "lan": lan, "lan_doc": lan_doc,
                     "status": None, "status_text": "等待稿件审核通过",
                     "subtitle_id": None, "aid": aid, "cid": cid,
-                    "state": state, "state_desc": state_desc, "path": srt_path}
+                    "state": state, "state_desc": state_desc, "dtime": dtime,
+                    "scheduled": scheduled_waiting, "path": srt_path}
+        if scheduled_waiting:
+            self._log("稿件「%s」，已通过审核（定时发布 %s），继续尝试绑定字幕" % (
+                state_desc or "等待发布", self.format_ts(dtime) or "时间未知"))
         self._log("准备上传字幕: %s（%d 条字幕，%.1f KB，语言: %s %s）" % (
             os.path.basename(srt_path), len(cues), size_kb, lan, lan_doc))
 
@@ -474,14 +509,19 @@ class BiliClient:
             msg = pj.get("message") or "未知错误"
             if code == -403:
                 # 稿件刚提交还在审核/同步中时也会 -403：交给待补传队列稍后自动重试
-                reason = ("稿件当前状态「%s」，可能仍在审核或同步中" % (state_desc or "未知")
-                          if state != 0 else "B站返回访问权限不足，稿件可能仍在审核/同步，或账号暂无该稿件字幕权限")
+                if scheduled_waiting:
+                    reason = ("稿件当前状态「%s」（定时发布 %s），B站暂未开放字幕绑定"
+                              % (state_desc or "等待发布", self.format_ts(dtime) or "时间未知"))
+                elif state == 0:
+                    reason = "B站返回访问权限不足，稿件可能仍在审核/同步，或账号暂无该稿件字幕权限"
+                else:
+                    reason = "稿件当前状态「%s」，可能仍在审核或同步中" % (state_desc or "未知")
                 text_msg = "字幕绑定被拒绝（-403 %s）：%s；将稍后自动重试" % (msg, reason)
                 self._log(text_msg)
                 return {"ok": False, "pending": True, "msg": text_msg, "lan": lan, "lan_doc": lan_doc,
                         "status": None, "status_text": "等待重试", "subtitle_id": None,
                         "aid": aid, "cid": cid, "state": state, "state_desc": state_desc,
-                        "path": srt_path}
+                        "dtime": dtime, "scheduled": scheduled_waiting, "path": srt_path}
             hint = ""
             if code == 79011:
                 hint = "（语言代码 %s 不被接受）" % lan
@@ -499,13 +539,18 @@ class BiliClient:
             time.sleep(0.8)
         status_text = self.SUBTITLE_STATUS_TEXT.get(status, "未知") if status is not None else "未查询到记录"
         res = {"lan": lan, "lan_doc": lan_doc, "status": status, "status_text": status_text,
-               "subtitle_id": sid, "aid": aid, "cid": cid, "state_desc": state_desc}
+               "subtitle_id": sid, "aid": aid, "cid": cid, "state_desc": state_desc,
+               "state": state, "dtime": dtime, "scheduled": scheduled_waiting}
+        wait_note = ""
+        if scheduled_waiting:
+            wait_note = "；稿件「%s」，定时开放浏览时间 %s，到点开放后字幕自动生效" % (
+                state_desc or "通过审核，等待发布", self.format_ts(dtime) or "未知")
         if status == 5:
             res["ok"] = True
-            res["msg"] = "字幕已发布（语言「%s」，观众可在播放器 CC 菜单选择）" % lan_doc
+            res["msg"] = "字幕已发布（语言「%s」，观众可在播放器 CC 菜单选择）%s" % (lan_doc, wait_note)
         elif status in (1, 2, 6, 7):
             res["ok"] = True
-            res["msg"] = "字幕已提交，B站状态：%s（审核通过后自动生效）" % status_text
+            res["msg"] = "字幕已提交，B站状态：%s（审核通过后自动生效）%s" % (status_text, wait_note)
         elif status in (3, 8):
             res["ok"] = False
             res["msg"] = "字幕未通过审核（B站状态：%s），请到 B站 创作中心-字幕管理 查看原因" % status_text

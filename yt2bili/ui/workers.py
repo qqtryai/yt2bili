@@ -32,15 +32,18 @@ class BaseWorker(QThread):
 
 
 class SearchWorker(BaseWorker):
-    def __init__(self, keyword, count, date_text, proxy, cookies_file="", cookies_from_browser=None):
+    def __init__(self, keyword, count, date_text, proxy, cookies_file="", cookies_from_browser=None,
+                 channel=""):
         super().__init__()
         self.keyword, self.count, self.date_text = keyword, count, date_text
         self.proxy, self.cookies_file = proxy, cookies_file
         self.cookies_from_browser = cookies_from_browser
+        self.channel = channel
 
     def work(self):
         return search_videos(self.keyword, self.count, self.date_text,
-                             self.proxy, self.cookies_file, self.cookies_from_browser, self.log.emit)
+                             self.proxy, self.cookies_file, self.cookies_from_browser, self.log.emit,
+                             channel=self.channel)
 
 
 class ProbeWorker(BaseWorker):
@@ -263,9 +266,12 @@ class SubtitleUploadWorker(BaseWorker):
 
 
 class PendingSubtitleBatchWorker(BaseWorker):
-    """自动补传等待中的字幕：逐个检查稿件是否审核通过（state=0），通过后立即上传。
+    """自动补传等待中的字幕：逐个检查稿件审核状态，过审后上传字幕。
 
-    每次只处理到期的待补传任务；未通过的返回 pending=True，由主窗口按退避时间再查。
+    - 稿件「审核中」等未过审状态：返回 pending=True，由主窗口按退避时间再查。
+    - 稿件「通过审核，等待发布」（定时发布，实测 state=-40）：已过审，允许尝试绑定字幕；
+      若同语言字幕已存在（已发布/平台审核中）则直接视为完成，不再重复上传。
+    - 每次只处理到期的待补传任务。
     """
 
     def __init__(self, tasks, cookie_text, line="AUTO"):
@@ -285,40 +291,75 @@ class PendingSubtitleBatchWorker(BaseWorker):
                 results.append(base)
                 continue
             try:
-                state, state_desc, aid, cid = self.client.archive_state(bvid)
+                state, state_desc, aid, cid, dtime = self.client.archive_state(bvid)
             except Exception as e:
                 base.update({"ok": False, "pending": True, "state": None,
                              "state_desc": "", "msg": "查询稿件状态失败: %s" % e})
                 results.append(base)
                 continue
-            if state != 0:
-                base.update({"ok": False, "pending": True, "state": state,
-                             "state_desc": state_desc,
-                             "msg": "稿件状态：%s" % (state_desc or ("state=%s" % state))})
-                results.append(base)
-                continue
+            desc = state_desc or ("state=%s" % state)
+            scheduled = BiliClient.is_scheduled_waiting(state, state_desc)
+            dtime_txt = BiliClient.format_ts(dtime)
+            when = ("（定时 %s）" % dtime_txt) if dtime_txt else ""
             lan = (t.get("lan") or "").strip()
-            # 若同语言轨道已有字幕（例如用户已在网页手动上传），跳过避免重复上传/覆盖
+
+            # 先查同语言轨道是否已有字幕（已发布/平台审核中/待提交都算已成功提交）；
+            # 定时发布稿件在等待开放期间也应显示「完成，等待开放浏览」而不是一直「等待」。
+            ex_status, _sid = None, None
             try:
                 ex_status, _sid = self.client._get_subtitle_state(cid, aid, lan)
             except Exception:
                 ex_status = None
             if ex_status in (1, 2, 5, 6, 7):
                 st_txt = self.client.SUBTITLE_STATUS_TEXT.get(ex_status, str(ex_status))
-                msg = "同语言（%s）字幕已存在（B站状态：%s），跳过自动补传" % (lan, st_txt)
+                if scheduled:
+                    msg = ("字幕已完成（B站状态：%s）；稿件「%s」，等待定时开放浏览%s"
+                           % (st_txt, state_desc or "通过审核，等待发布", when))
+                else:
+                    msg = "同语言（%s）字幕已存在（B站状态：%s），跳过自动补传" % (lan, st_txt)
                 self.log.emit("稿件 %s %s" % (bvid, msg))
                 base.update({"ok": True, "pending": False, "msg": msg,
-                             "lan": lan, "status": ex_status, "path": srt})
+                             "lan": lan, "status": ex_status, "path": srt,
+                             "state": state, "state_desc": state_desc,
+                             "scheduled": scheduled, "dtime": dtime})
                 results.append(base)
                 continue
-            self.log.emit("稿件 %s 已通过审核（%s），开始自动补传字幕: %s" % (
-                bvid, state_desc or "开放浏览", os.path.basename(srt)))
+            if ex_status in (3, 8):
+                st_txt = self.client.SUBTITLE_STATUS_TEXT.get(ex_status, str(ex_status))
+                msg = ("同语言（%s）字幕已存在但未通过审核（B站状态：%s），"
+                       "请到 B站 创作中心-字幕管理 查看" % (lan, st_txt))
+                self.log.emit("稿件 %s %s" % (bvid, msg))
+                base.update({"ok": False, "pending": False, "msg": msg,
+                             "lan": lan, "status": ex_status, "path": srt,
+                             "state": state, "state_desc": state_desc,
+                             "scheduled": scheduled, "dtime": dtime})
+                results.append(base)
+                continue
+            if ("不通过" in (state_desc or "")) or ("驳回" in (state_desc or "")):
+                msg = "稿件审核未通过（%s），无法补传字幕" % desc
+                base.update({"ok": False, "pending": False, "msg": msg,
+                             "state": state, "state_desc": state_desc,
+                             "scheduled": scheduled, "dtime": dtime})
+                results.append(base)
+                continue
+            if state != 0 and not scheduled:
+                base.update({"ok": False, "pending": True, "state": state,
+                             "state_desc": state_desc, "scheduled": scheduled,
+                             "dtime": dtime, "msg": "稿件状态：%s" % desc})
+                results.append(base)
+                continue
+            self.log.emit("稿件 %s 已通过审核（%s%s），开始自动补传字幕: %s" % (
+                bvid, state_desc or "开放浏览", ("，" + ("定时 " + dtime_txt) if dtime_txt else ""),
+                os.path.basename(srt)))
             try:
-                res = self.client.upload_subtitle(bvid, srt, t.get("lan") or "")
+                res = self.client.upload_subtitle(bvid, srt, lan)
             except Exception as e:
-                res = {"ok": False, "msg": str(e), "lan": t.get("lan", ""), "status": None}
+                res = {"ok": False, "msg": str(e), "lan": lan, "status": None}
             res["task"] = t
             res["bvid"] = bvid
             res["path"] = srt
+            res["scheduled"] = bool(res.get("scheduled", scheduled))
+            res["dtime"] = res.get("dtime") or dtime
+            res["state_desc"] = res.get("state_desc") or state_desc
             results.append(res)
         return results
