@@ -6,6 +6,7 @@
   2. 直接运行源码：python yt2bili/main.py
   3. PyInstaller 打包（由顶层 run.py 调用 main()）
 """
+import hashlib
 import os
 import sys
 import traceback
@@ -72,6 +73,63 @@ def _find_app_icon():
     return ""
 
 
+class SingleInstanceGuard:
+    """单实例守卫：同一用户同时只允许运行一个 YT2Bili。
+
+    基于 QLocalServer/QLocalSocket（Windows 上为命名管道），进程崩溃后
+    系统自动回收，不会留下需要手工清理的锁文件。再次双击 exe 时，
+    新进程向已运行实例发送 activate 消息（唤起主窗口）后直接退出。
+    """
+
+    def __init__(self):
+        tag = hashlib.md5(os.path.expanduser("~").encode("utf-8", "ignore")).hexdigest()[:8]
+        self.name = "YT2Bili_SingleInstance_" + tag
+        self.server = None
+        self.on_activate = None
+
+    def _ping_existing(self, timeout=300):
+        from PySide6.QtNetwork import QLocalSocket
+        sock = QLocalSocket()
+        sock.connectToServer(self.name)
+        if sock.waitForConnected(timeout):
+            # 连接本身即代表“再次启动”，无需依赖数据送达（避免快速断开丢包）
+            sock.write(b"activate")
+            sock.flush()
+            sock.disconnectFromServer()
+            return True
+        return False
+
+    def try_acquire(self):
+        """返回 True 表示抢到唯一实例；False 表示已有实例在运行。"""
+        from PySide6.QtNetwork import QLocalServer
+        # 已有实例 -> 通知它显示主窗口，本进程退出
+        if self._ping_existing():
+            return False
+        self.server = QLocalServer()
+        self.server.newConnection.connect(self._on_new_connection)
+        if self.server.listen(self.name):
+            return True
+        # listen 失败：可能是上一个进程残留的管道，也可能是两个实例同时启动
+        self.server.close()
+        if self._ping_existing():
+            return False
+        QLocalServer.removeServer(self.name)
+        if self.server.listen(self.name):
+            return True
+        # 极端情况下仍无法监听，保守起见让它启动，避免完全打不开软件
+        _diag("single instance server unavailable, allow launch")
+        self.server = None
+        return True
+
+    def _on_new_connection(self):
+        conn = self.server.nextPendingConnection()
+        if conn is not None:
+            conn.disconnected.connect(conn.deleteLater)
+            conn.disconnectFromServer()
+        if self.on_activate is not None:
+            self.on_activate()
+
+
 def main():
     _diag("=== start ===")
     _set_windows_app_id()
@@ -86,6 +144,10 @@ def main():
 
     app = QApplication(sys.argv)
     app.setApplicationName("YT2Bili")
+    guard = SingleInstanceGuard()
+    if not guard.try_acquire():
+        _diag("another instance already running; activated it and exit")
+        return 0
     try:
         icon_path = _find_app_icon()
         if icon_path:
@@ -98,6 +160,7 @@ def main():
         _diag("icon load failed:\n" + traceback.format_exc())
     _diag("QApplication created")
     win = MainWindow()
+    guard.on_activate = win._show_from_tray
     _diag("MainWindow created")
     win.show()
     _diag("shown, entering event loop")

@@ -19,6 +19,8 @@ class BaseWorker(QThread):
     def run(self):
         try:
             result = self.work()
+            if isinstance(result, dict) and getattr(self, "task_id", 0) and "task_id" not in result:
+                result["task_id"] = self.task_id
             self.done.emit(result)
         except Exception as e:
             if isinstance(e, RuntimeError):
@@ -61,7 +63,7 @@ class ProbeWorker(BaseWorker):
 
 class DownloadWorker(BaseWorker):
     def __init__(self, videos, save_dir, proxy, cookies_file="", cookies_from_browser=None,
-                 quality="best", subtitle_mode="none", max_attempts=5):
+                 quality="best", subtitle_mode="none", max_attempts=5, task_id=0):
         super().__init__()
         self.videos, self.save_dir = videos, save_dir
         self.proxy, self.cookies_file = proxy, cookies_file
@@ -69,13 +71,32 @@ class DownloadWorker(BaseWorker):
         self.quality = quality
         self.subtitle_mode = subtitle_mode
         self.max_attempts = max_attempts
+        self.task_id = int(task_id or 0)
         self.current = 0
         self.total = len(videos)
+        # 本次队列的运行参数（持久化后供「重新运行所有失败任务」沿用）
+        self.settings = {
+            "task_id": self.task_id,
+            "save_dir": save_dir,
+            "proxy": proxy or "",
+            "cookies_file": cookies_file or "",
+            "cookies_from_browser": cookies_from_browser or "",
+            "quality": quality or "best",
+            "subtitle_mode": subtitle_mode or "none",
+            "max_attempts": max_attempts,
+        }
         # 队列状态（供主窗口「查看下载队列」实时显示；只由本 worker 线程修改）
+        # 每项保留 video 精简信息（含所选格式），以便失败后在队列中直接重跑
         self._queue = []
         for i, v in enumerate(videos or []):
+            fid = str((v or {}).get("selected_fmt_id") or "")
+            fmt_list = []
+            if fid and fid != "__audio__":
+                fmt_list = [dict(f) for f in ((v or {}).get("formats") or [])
+                            if str(f.get("format_id") or "") == fid]
             self._queue.append({
                 "seq": i + 1,
+                "task_id": self.task_id,
                 "id": v.get("id", ""),
                 "title": v.get("title") or v.get("id") or "",
                 "url": v.get("url", ""),
@@ -84,6 +105,14 @@ class DownloadWorker(BaseWorker):
                 "progress": 0,
                 "detail": "等待下载",
                 "format_desc": "",
+                "video": {
+                    "id": v.get("id", ""),
+                    "title": v.get("title") or v.get("id") or "",
+                    "url": v.get("url", ""),
+                    "channel": v.get("channel", ""),
+                    "selected_fmt_id": fid,
+                    "formats": fmt_list,
+                },
             })
 
     progress = Signal(int, str)   # 百分比, 文本
@@ -146,7 +175,7 @@ class DownloadWorker(BaseWorker):
                 self.log.emit(prefix + "[错误] 下载失败: 《%s》 %s" % (title, msg))
                 self.item_failed.emit({"id": v.get("id", ""), "title": title,
                                        "url": v.get("url", ""), "channel": v.get("channel", ""),
-                                       "error": msg})
+                                       "task_id": self.task_id, "error": msg})
                 continue
             q["state"] = "成功"
             q["progress"] = 100
@@ -160,6 +189,7 @@ class DownloadWorker(BaseWorker):
             res["url"] = v.get("url", res.get("url", ""))
             res["channel"] = v.get("channel", "")
             res["format_desc"] = qdesc
+            res["task_id"] = self.task_id
             results.append(res)
             self.item_done.emit(res)
         return results
@@ -176,13 +206,14 @@ class VerifyWorker(BaseWorker):
 
 class UploadWorker(BaseWorker):
     def __init__(self, filepath, cookie_text, meta, proxy=None, line="AUTO",
-                 want_subtitle=False, subtitle_path=""):
+                 want_subtitle=False, subtitle_path="", task_id=0):
         super().__init__()
         self.filepath = filepath
         self.client = BiliClient(cookie_text, line, proxy, self.log.emit)
         self.meta = meta or {}
         self.want_subtitle = bool(want_subtitle)
         self.subtitle_path = (subtitle_path or "").strip()   # 手选字幕；空 = 自动找视频旁同名 .srt
+        self.task_id = int(task_id or 0)
 
     upload_progress = Signal(int, str)
     publish_progress = Signal(int, str)
@@ -247,11 +278,12 @@ class UploadWorker(BaseWorker):
 class SubtitleUploadWorker(BaseWorker):
     """给已上传的稿件补传字幕（视频同目录下的同名 SRT）。"""
 
-    def __init__(self, bvid, subtitle_path, cookie_text, proxy=None, line="AUTO", lan=""):
+    def __init__(self, bvid, subtitle_path, cookie_text, proxy=None, line="AUTO", lan="", task_id=0):
         super().__init__()
         self.bvid = bvid
         self.subtitle_path = subtitle_path
         self.lan = lan
+        self.task_id = int(task_id or 0)
         self.client = BiliClient(cookie_text, line, proxy, self.log.emit)
 
     def work(self):

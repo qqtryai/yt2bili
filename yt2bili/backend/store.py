@@ -44,23 +44,30 @@ class HistoryStore:
                     channel TEXT DEFAULT '', meta TEXT DEFAULT ''
                 )
             """)
-            # 旧库迁移：补充 channel / meta 列
+            # 旧库迁移：补充 channel / meta / task_id 列
             # channel = 原始 YouTube 频道；meta = 本次操作的附加设置（如上传投稿设置 JSON）
+            # task_id = 递增的批次任务号（同一下载队列或同一上传任务的子记录共用）
             cols = [r[1] for r in conn.execute("PRAGMA table_info(history)").fetchall()]
             if "channel" not in cols:
                 conn.execute("ALTER TABLE history ADD COLUMN channel TEXT DEFAULT ''")
             if "meta" not in cols:
                 conn.execute("ALTER TABLE history ADD COLUMN meta TEXT DEFAULT ''")
+            if "task_id" not in cols:
+                conn.execute("ALTER TABLE history ADD COLUMN task_id TEXT DEFAULT ''")
             conn.commit()
 
     def add(self, action, status, video_id="", title="", url="",
-            local_path="", bvid="", detail="", channel="", meta=""):
+            local_path="", bvid="", detail="", channel="", meta="", task_id=""):
         """新增一条永久记录，返回新记录自增 id。
 
         meta: 可选；dict 或 JSON 字符串，保存本次操作的附加设置（如上传投稿设置），
               仅写入 SQLite（CSV 保持原 10 列，方便 Excel 打开）。
+        task_id: 可选；递增的批次任务号，写入 SQLite 的 task_id 列，同时在 detail 前加 [#N] 便于 CSV 查看/搜索。
         """
         ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        tid = str(task_id or "").strip()
+        if tid:
+            detail = "[#%s] %s" % (tid, detail)
         base_row = (ts, action, status, video_id, title, url, local_path, bvid, detail, channel)
         if isinstance(meta, str):
             meta_text = meta
@@ -71,9 +78,9 @@ class HistoryStore:
         with self._lock:
             with sqlite3.connect(self.db_path) as conn:
                 cur = conn.execute("""
-                    INSERT INTO history (ts,action,status,video_id,title,url,local_path,bvid,detail,channel,meta)
-                    VALUES (?,?,?,?,?,?,?,?,?,?,?)
-                """, base_row + (meta_text,))
+                    INSERT INTO history (ts,action,status,video_id,title,url,local_path,bvid,detail,channel,meta,task_id)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+                """, base_row + (meta_text, tid))
                 conn.commit()
                 rec_id = cur.lastrowid
             new_file = not os.path.isfile(self.csv_path)
@@ -104,11 +111,11 @@ class HistoryStore:
     def query_with_id(self, limit=500):
         """返回带数据库 id 的记录，供界面删除/右键重试使用。
 
-        每行: (id, ts, action, status, video_id, title, url, local_path, bvid, detail, channel, meta)
+        每行: (id, ts, action, status, video_id, title, url, local_path, bvid, detail, channel, meta, task_id)
         """
         with sqlite3.connect(self.db_path) as conn:
             cur = conn.execute("""
-                SELECT id,ts,action,status,video_id,title,url,local_path,bvid,detail,channel,meta
+                SELECT id,ts,action,status,video_id,title,url,local_path,bvid,detail,channel,meta,task_id
                 FROM history ORDER BY id DESC LIMIT ?
             """, (limit,))
             return cur.fetchall()
@@ -294,6 +301,8 @@ class ConfigStore:
         "cookie_enabled": "true",
         "download_retries": "5",
         "desktop_notify": "true",
+        "auto_shutdown": "false",
+        "last_task_id": "0",
     }
 
     def __init__(self, directory=None):

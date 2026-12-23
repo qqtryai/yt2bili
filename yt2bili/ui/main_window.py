@@ -12,14 +12,14 @@ import webbrowser
 import importlib.metadata
 from datetime import datetime, timedelta
 
-from PySide6.QtCore import Qt, QTime, QDateTime, QTimer, QEvent
+from PySide6.QtCore import Qt, QTime, QDateTime, QTimer, QEvent, Signal
 from PySide6.QtWidgets import (
     QMainWindow, QWidget, QTabWidget, QVBoxLayout, QHBoxLayout, QFormLayout,
     QGridLayout, QGroupBox, QLabel, QLineEdit, QPushButton, QSpinBox,
     QCheckBox, QTableWidget, QTableWidgetItem, QHeaderView, QComboBox,
     QProgressBar, QTextEdit, QFileDialog, QAbstractItemView,
     QDateTimeEdit, QSplitter, QScrollArea, QFrame, QToolButton, QMenu,
-    QApplication, QSizePolicy, QSystemTrayIcon, QStyle, QDialog,
+    QApplication, QSizePolicy, QSystemTrayIcon, QStyle, QDialog, QMessageBox,
 )
 from PySide6.QtGui import QAction, QFont, QColor, QPalette, QIcon, QBrush
 
@@ -217,47 +217,70 @@ def collect_about_rows():
 class DownloadQueueDialog(QDialog):
     """非模态「下载队列」窗口：实时显示当前/最近一次批量下载每项的状态与进度。"""
 
+    retry_failed_requested = Signal(bool)   # 是否「一直重试直到全部成功」
+
     STATE_COLORS = {
         "等待中": "#888888",
         "下载中": "#2B6CB0",
         "成功": "#1E8449",
         "失败": "#C0392B",
     }
+    FINAL_STATES = ("成功", "失败")
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("下载队列")
         self.setModal(False)
-        self.resize(900, 360)
+        self.resize(960, 380)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(10, 10, 10, 10)
         lay.setSpacing(6)
         self.lbl_summary = QLabel("暂无下载任务")
         lay.addWidget(self.lbl_summary)
-        self.tbl = QTableWidget(0, 6)
-        self.tbl.setHorizontalHeaderLabels(["序号", "标题", "状态", "进度", "画质/格式", "说明"])
-        make_header_resizable(self.tbl, [46, 280, 66, 56, 110, 320])
+        self.tbl = QTableWidget(0, 7)
+        self.tbl.setHorizontalHeaderLabels(["任务ID", "序号", "标题", "状态", "进度", "画质/格式", "说明"])
+        make_header_resizable(self.tbl, [66, 46, 260, 66, 56, 110, 300])
         self.tbl.verticalHeader().setVisible(False)
         self.tbl.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.tbl.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.tbl.setAlternatingRowColors(True)
         lay.addWidget(self.tbl, 1)
-        hint = QLabel("队列实时更新（等待中 / 下载中 / 成功 / 失败）；清晰度、字幕、保存目录、代理沿用"
-                      "「① 搜索与下载」当前设置。关闭本窗口不影响下载。")
+        btn_row = QHBoxLayout()
+        btn_row.setContentsMargins(0, 0, 0, 0)
+        self.chk_retry_until_done = QCheckBox("一直重试直到全部成功")
+        self.chk_retry_until_done.setChecked(False)
+        self.chk_retry_until_done.setToolTip(
+            "勾选后点「重新运行所有失败任务」：每轮队列结束后若仍有失败项，会自动用新队列继续重试，\n"
+            "直到全部成功；取消勾选即可在本轮结束后停止。默认不勾选。")
+        btn_row.addWidget(self.chk_retry_until_done)
+        btn_row.addStretch(1)
+        self.btn_retry_failed = QPushButton("重新运行所有失败任务")
+        self.btn_retry_failed.setEnabled(False)
+        self.btn_retry_failed.clicked.connect(
+            lambda: self.retry_failed_requested.emit(self.chk_retry_until_done.isChecked()))
+        btn_row.addWidget(self.btn_retry_failed)
+        lay.addLayout(btn_row)
+        hint = QLabel("队列实时更新（等待中 / 下载中 / 成功 / 失败），并保存到 data/download_queue.json，"
+                      "重开软件后仍显示最后一次队列；队列全部结束后可将失败条目组成新队列重跑"
+                      "（每次重跑分配新的递增任务ID，沿用该队列的清晰度、字幕、保存目录与代理）。"
+                      "关闭本窗口不影响下载。")
         hint.setStyleSheet("color:#888; font-size:11px;")
         hint.setWordWrap(True)
         lay.addWidget(hint)
+        self._retry_count = 0
 
-    def set_queue(self, queue):
+    def set_queue(self, queue, running=False):
         queue = list(queue or [])
         counts = {"等待中": 0, "下载中": 0, "成功": 0, "失败": 0}
         for q in queue:
             st = q.get("state") or "等待中"
             counts[st] = counts.get(st, 0) + 1
         if queue:
+            tid = queue[0].get("task_id") or ""
+            prefix = ("任务 #%s：" % tid) if tid else ""
             self.lbl_summary.setText(
-                "共 %d 个任务：等待中 %d · 下载中 %d · 成功 %d · 失败 %d" % (
-                    len(queue), counts.get("等待中", 0), counts.get("下载中", 0),
+                "%s共 %d 个任务：等待中 %d · 下载中 %d · 成功 %d · 失败 %d" % (
+                    prefix, len(queue), counts.get("等待中", 0), counts.get("下载中", 0),
                     counts.get("成功", 0), counts.get("失败", 0)))
         else:
             self.lbl_summary.setText("暂无下载任务")
@@ -266,14 +289,71 @@ class DownloadQueueDialog(QDialog):
             st = q.get("state") or "等待中"
             color = QColor(self.STATE_COLORS.get(st, "#888888"))
             title = str(q.get("title") or q.get("id") or "")
-            self.tbl.setItem(i, 0, make_cell(str(q.get("seq", i + 1))))
-            self.tbl.setItem(i, 1, make_cell(title, "完整标题：\n" + title))
-            self.tbl.setItem(i, 2, make_cell(st, "下载状态：%s" % st, color))
+            self.tbl.setItem(i, 0, make_cell(str(q.get("task_id") or "—")))
+            self.tbl.setItem(i, 1, make_cell(str(q.get("seq", i + 1))))
+            self.tbl.setItem(i, 2, make_cell(title, "完整标题：\n" + title))
+            self.tbl.setItem(i, 3, make_cell(st, "下载状态：%s" % st, color))
             pct = int(q.get("progress") or 0)
-            self.tbl.setItem(i, 3, make_cell("%d%%" % pct, "当前视频下载进度：%d%%" % pct, color))
-            self.tbl.setItem(i, 4, make_cell(str(q.get("format_desc") or "—")))
+            self.tbl.setItem(i, 4, make_cell("%d%%" % pct, "当前视频下载进度：%d%%" % pct, color))
+            self.tbl.setItem(i, 5, make_cell(str(q.get("format_desc") or "—")))
             detail = str(q.get("detail") or "")
-            self.tbl.setItem(i, 5, make_cell(detail, detail))
+            self.tbl.setItem(i, 6, make_cell(detail, detail))
+
+        # 仅在「所有任务已结束 + 存在失败项 + 当前没有下载线程」时允许重跑
+        failed = counts.get("失败", 0)
+        all_done = bool(queue) and all(
+            (q.get("state") or "等待中") in self.FINAL_STATES for q in queue)
+        can_retry = all_done and failed > 0 and not running
+        self._retry_count = failed if can_retry else 0
+        self.btn_retry_failed.setEnabled(can_retry)
+        if can_retry:
+            self.btn_retry_failed.setText("重新运行所有失败任务（%d）" % failed)
+            self.btn_retry_failed.setToolTip(
+                "把当前队列中的 %d 个失败条目组成新的下载队列运行（新任务ID），窗口将切换为新队列并实时更新状态" % failed)
+        else:
+            self.btn_retry_failed.setText("重新运行所有失败任务")
+            if running:
+                reason = "下载队列正在运行，等所有任务结束后可用"
+            elif not queue:
+                reason = "暂无下载任务"
+            elif not all_done:
+                reason = "队列尚未全部结束"
+            else:
+                reason = "当前队列没有失败任务"
+            self.btn_retry_failed.setToolTip(reason)
+
+
+class ShutdownCountdownDialog(QDialog):
+    """任务结束后 5 分钟自动关机倒计时窗口，可随时点「取消关机」中止。"""
+
+    cancel_requested = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("自动关机倒计时")
+        self.setModal(False)
+        self.resize(430, 130)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(14, 12, 14, 12)
+        lay.setSpacing(8)
+        self.lbl = QLabel("")
+        self.lbl.setWordWrap(True)
+        lay.addWidget(self.lbl)
+        row = QHBoxLayout()
+        row.addStretch(1)
+        btn_cancel = QPushButton("取消关机")
+        btn_cancel.clicked.connect(self.cancel_requested.emit)
+        row.addWidget(btn_cancel)
+        lay.addLayout(row)
+
+    def set_remaining(self, seconds):
+        m, s = divmod(max(0, int(seconds)), 60)
+        self.lbl.setText("所有下载 / 上传任务已结束，系统将在 <b>%02d:%02d</b> 后自动关机。<br>"
+                         "如需继续使用电脑，请点击「取消关机」。" % (m, s))
+
+    def closeEvent(self, event):
+        self.cancel_requested.emit()
+        super().closeEvent(event)
 
 
 class MainWindow(QMainWindow):
@@ -308,6 +388,16 @@ class MainWindow(QMainWindow):
         self._pending_timer = None
         self._toasts = ToastManager()     # 右下角桌面通知（不依赖系统通知设置）
         self._download_queue = []         # 当前/最近一次下载队列快照
+        self._download_queue_settings = {}  # 该队列的运行参数（供重跑失败任务沿用）
+        self._download_worker_running = False
+        self._last_task_id = 0               # 递增任务ID（持久化在 config.json）
+        self._auto_retry_failed = False      # 重跑失败时是否一直重试到全部成功
+        self._shutdown_deadline = 0          # 自动关机倒计时截止 Unix 时间（0=未倒计时）
+        self._shutdown_dialog = None
+        self._force_quit = False          # 托盘「退出」/自动关机时强制真正退出，不走隐藏到托盘
+        self._had_active_tasks = False
+        self._shutdown_tick = QTimer(self)
+        self._shutdown_tick.timeout.connect(self._on_shutdown_tick)
         self._queue_dialog = None
         self._download_batch_total = 0
         self._history_view_rows = []      # 历史表格当前显示行（已按筛选）
@@ -322,7 +412,9 @@ class MainWindow(QMainWindow):
         self._refresh_downloaded_combo()
         self.refresh_local_videos()
         self._restore_last_search()
+        self._restore_download_queue()
         self._init_pending_subtitles()
+        self._shutdown_tick.start(1000)
 
     # ==================== UI 构建 ====================
     def _build_ui(self):
@@ -470,7 +562,7 @@ class MainWindow(QMainWindow):
             "清晰度/预估大小*：查询清晰度后，这一列会变成下拉框，可直接为该视频选具体格式（分辨率/帧率/大小/容器/是否含音频）；\n"
             "未查询过的显示「默认最高画质」，下载时按最高画质处理。\n"
             "上传时间：未配置 Cookie 时 YouTube 快速搜索不返回该字段，显示「—」。\n"
-            "右键条目可复制地址/标题。"
+            "右键条目可复制地址/标题；已下载过则还可复制本地路径、打开所在文件夹；已上传则可在浏览器打开Bilibili地址。"
         )
         make_header_resizable(self.table, [40, 270, 110, 85, 60, 80, 92, 228, 180])
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
@@ -560,8 +652,9 @@ class MainWindow(QMainWindow):
         d.addWidget(self.btn_download, 0, 4)
         self.btn_queue = QPushButton("查看下载队列")
         self.btn_queue.setMinimumWidth(118)
-        self.btn_queue.setToolTip("打开非模态窗口，实时查看本次/最近一次批量下载的队列：\n"
-                                  "每项的等待 / 下载中 / 成功 / 失败状态、进度、画质与说明。")
+        self.btn_queue.setToolTip("打开非模态窗口，实时查看本次/最近一次批量下载的队列（重开软件后仍显示）：\n"
+                                  "每项的等待 / 下载中 / 成功 / 失败状态、进度、画质与说明；\n"
+                                  "全部结束后可一键「重新运行所有失败任务」。")
         self.btn_queue.clicked.connect(self.show_download_queue)
         d.addWidget(self.btn_queue, 0, 5)
         retry_box = QHBoxLayout()
@@ -838,7 +931,7 @@ class MainWindow(QMainWindow):
         lrow.setContentsMargins(0, 0, 0, 0)
         lrow.setSpacing(6)
         self.lbl_local_hint = QLabel("双击或右键「填入投稿设置」把该视频填入上方表单（已下载视频/标题/简介自动带上）；"
-                                    "右键还可复制、已删除则重新下载、补传字幕、删除该条目。")
+                                    "右键还可复制地址/标题/频道/本地路径、打开所在文件夹、已删除则重新下载、补传字幕、删除该条目。")
         self.lbl_local_hint.setStyleSheet("color: #888; font-size: 11px;")
         self.lbl_local_hint.setWordWrap(True)
         lrow.addWidget(self.lbl_local_hint, 1)
@@ -869,6 +962,8 @@ class MainWindow(QMainWindow):
             "QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background:none; }"
         )
         l.addWidget(self.txt_log)
+        log_box = QVBoxLayout()
+        log_box.setSpacing(3)
         log_row = QHBoxLayout()
         lbl_log_file = QLabel("日志文件：" + os.path.join(data_dir(), "yt2bili.log"))
         lbl_log_file.setStyleSheet("color:#888; font-size:11px;")
@@ -877,7 +972,32 @@ class MainWindow(QMainWindow):
         btn_open_log.setToolTip("用记事本/默认程序打开 data/yt2bili.log")
         btn_open_log.clicked.connect(self.open_log_file)
         log_row.addWidget(btn_open_log)
-        l.addLayout(log_row)
+        log_box.addLayout(log_row)
+
+        opt_row = QHBoxLayout()
+        opt_row.setSpacing(8)
+        self.chk_auto_shutdown = QCheckBox("任务结束后自动关机（5分钟内可取消）")
+        self.chk_auto_shutdown.setChecked(False)
+        self.chk_auto_shutdown.setToolTip(
+            "默认关闭；勾选后，所有下载 / 上传任务（含下载失败自动重跑）全部结束后，\n"
+            "将在 5 分钟后自动关机，倒计时期间可点「取消关机」中止。\n"
+            "开关状态保存在 data/config.json，下次打开软件保持上次设置。")
+        self.chk_auto_shutdown.toggled.connect(self._on_auto_shutdown_toggled)
+        opt_row.addWidget(self.chk_auto_shutdown)
+        self.chk_close_to_tray = QCheckBox("关闭窗口后台运行")
+        self.chk_close_to_tray.setChecked(True)
+        self.chk_close_to_tray.setToolTip(
+            "默认开启：点击主窗口右上角 × 时仅隐藏窗口、保留系统托盘图标，\n"
+            "下载 / 上传 / 字幕补传等任务继续在后台执行，也不会弹出「有未完成的任务」提示。\n"
+            "双击托盘图标或右键「显示主窗口 / 切换到某个标签页」可随时恢复界面；\n"
+            "右键托盘「退出」才是真正退出程序。\n"
+            "关闭此开关：关闭主窗口即真正退出，同时移除托盘图标（如有未完成任务仍会弹窗确认）。\n"
+            "开关状态保存在 data/config.json，下次打开软件保持上次设置。")
+        self.chk_close_to_tray.toggled.connect(self._on_close_to_tray_toggled)
+        opt_row.addWidget(self.chk_close_to_tray)
+        opt_row.addStretch(1)
+        log_box.addLayout(opt_row)
+        l.addLayout(log_box)
         lay.addWidget(g_log, 1)
 
         g_hist = QGroupBox("永久记录（SQLite + CSV，程序关闭后仍保留）")
@@ -888,14 +1008,15 @@ class MainWindow(QMainWindow):
         hsearch.addWidget(QLabel("搜索记录:"))
         self.ed_hist_search = QLineEdit()
         self.ed_hist_search.setClearButtonEnabled(True)
-        self.ed_hist_search.setPlaceholderText("按标题 / 视频ID / BV号 / 结果列搜索或筛选（多个关键词用空格）")
+        self.ed_hist_search.setPlaceholderText("按标题 / 视频ID / BV号 / 任务ID / 结果列搜索或筛选（多个关键词用空格）")
         self.ed_hist_search.setToolTip("输入关键字即时筛选永久记录；可在右侧选择只按某一列筛选")
         self.ed_hist_search.textChanged.connect(self._on_history_filter_changed)
         hsearch.addWidget(self.ed_hist_search, 1)
         hsearch.addWidget(QLabel("筛选列:"))
         self.cb_hist_field = QComboBox()
         for label, key in [("全部字段", "all"), ("标题", "title"), ("视频ID", "video_id"),
-                           ("BV号", "bvid"), ("结果", "status"), ("动作", "action"), ("详情", "detail")]:
+                           ("BV号", "bvid"), ("结果", "status"), ("动作", "action"),
+                           ("详情", "detail"), ("任务ID", "task_id")]:
             self.cb_hist_field.addItem(label, key)
         self.cb_hist_field.currentIndexChanged.connect(self._on_history_filter_changed)
         hsearch.addWidget(self.cb_hist_field)
@@ -903,9 +1024,9 @@ class MainWindow(QMainWindow):
         self.lbl_hist_count.setStyleSheet("color: #888; font-size: 11px;")
         hsearch.addWidget(self.lbl_hist_count)
         h.addLayout(hsearch)
-        self.tbl_history = QTableWidget(0, 7)
-        self.tbl_history.setHorizontalHeaderLabels(["时间", "动作", "结果", "视频ID", "标题", "本地路径", "BV号"])
-        make_header_resizable(self.tbl_history, [145, 85, 65, 95, 300, 260, 90])
+        self.tbl_history = QTableWidget(0, 8)
+        self.tbl_history.setHorizontalHeaderLabels(["时间", "动作", "结果", "视频ID", "标题", "本地路径", "BV号", "任务ID"])
+        make_header_resizable(self.tbl_history, [145, 85, 65, 95, 300, 260, 90, 66])
         self.tbl_history.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.tbl_history.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.tbl_history.setSelectionMode(QAbstractItemView.ExtendedSelection)
@@ -1040,8 +1161,7 @@ class MainWindow(QMainWindow):
 
     def _copy_about_info(self, rows):
         text = "\n".join("%s: %s" % (k, v) for k, v in rows)
-        QApplication.clipboard().setText(text)
-        self.notify("关于信息已复制到剪贴板")
+        self._copy_text(text, "关于信息已复制到剪贴板")
 
     # ==================== 配置 ====================
     def _load_config(self):
@@ -1095,6 +1215,18 @@ class MainWindow(QMainWindow):
         self.chk_desktop_notify.blockSignals(True)
         self.chk_desktop_notify.setChecked(notify_on)
         self.chk_desktop_notify.blockSignals(False)
+        try:
+            self._last_task_id = max(0, int(c.get("last_task_id", 0) or 0))
+        except Exception:
+            self._last_task_id = 0
+        auto_shutdown = str(c.get("auto_shutdown", "false")).lower() in ("1", "true", "yes", "on")
+        self.chk_auto_shutdown.blockSignals(True)
+        self.chk_auto_shutdown.setChecked(auto_shutdown)
+        self.chk_auto_shutdown.blockSignals(False)
+        close_to_tray = str(c.get("close_to_tray", "true")).lower() not in ("0", "false", "no", "off")
+        self.chk_close_to_tray.blockSignals(True)
+        self.chk_close_to_tray.setChecked(close_to_tray)
+        self.chk_close_to_tray.blockSignals(False)
 
     def _on_desktop_notify_toggled(self, on):
         """桌面通知开关切换后立即保存配置（下次打开软件恢复）。"""
@@ -1103,6 +1235,34 @@ class MainWindow(QMainWindow):
             self.log("桌面通知已%s（下次打开软件保持此设置）" % ("开启" if on else "关闭"))
         except Exception:
             pass
+
+    def _on_auto_shutdown_toggled(self, on):
+        """自动关机开关切换后立即保存配置（默认关闭，下次打开软件恢复）。"""
+        self._save_config()
+        try:
+            if not on and self._shutdown_deadline:
+                self._cancel_shutdown("用户关闭了自动关机开关")
+            self.log("任务结束后自动关机已%s（下次打开软件保持此设置）" % ("开启" if on else "关闭"))
+        except Exception:
+            pass
+
+    def _on_close_to_tray_toggled(self, on):
+        """关闭窗口后台运行开关切换后立即保存配置（默认开启，下次打开软件恢复）。"""
+        self._save_config()
+        try:
+            self.log("关闭窗口后台运行已%s（下次打开软件保持此设置）" % ("开启" if on else "关闭"))
+        except Exception:
+            pass
+
+    def _next_task_id(self):
+        """分配并持久化递增任务ID：同一下载队列/同一上传任务共用，重跑队列获得新ID。"""
+        self._last_task_id = int(getattr(self, "_last_task_id", 0) or 0) + 1
+        self.cfg["last_task_id"] = str(self._last_task_id)
+        try:
+            self.cfg_store.save(self.cfg)
+        except Exception:
+            pass
+        return self._last_task_id
 
     def _save_config(self):
         cfg = {
@@ -1121,6 +1281,9 @@ class MainWindow(QMainWindow):
             "no_proxy": "true" if self.chk_no_proxy.isChecked() else "false",
             "download_retries": str(self.sp_retries.value()),
             "desktop_notify": "true" if self.chk_desktop_notify.isChecked() else "false",
+            "auto_shutdown": "true" if self.chk_auto_shutdown.isChecked() else "false",
+            "close_to_tray": "true" if self.chk_close_to_tray.isChecked() else "false",
+            "last_task_id": str(getattr(self, "_last_task_id", 0)),
         }
         self.cfg_store.save(cfg)
         self.cfg = cfg
@@ -1140,9 +1303,174 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
 
+    def _has_active_tasks(self):
+        """是否仍有下载/上传任务在执行（含下载失败自动重跑链、未完成队列项）。"""
+        for w in list(getattr(self, "workers", []) or []):
+            if isinstance(w, (DownloadWorker, UploadWorker, SubtitleUploadWorker,
+                              PendingSubtitleBatchWorker)):
+                try:
+                    if w.isRunning():
+                        return True
+                except RuntimeError:
+                    pass
+        if getattr(self, "_download_worker_running", False):
+            return True
+        if getattr(self, "_auto_retry_failed", False):
+            return True
+        if any((q.get("state") or "等待中") not in ("成功", "失败")
+               for q in getattr(self, "_download_queue", []) or []):
+            return True
+        return False
+
+    def _unfinished_task_summary(self):
+        """返回关闭软件时需要提示的未完成任务描述列表。"""
+        items = []
+        running_dl = 0
+        running_up = 0
+        for w in list(getattr(self, "workers", []) or []):
+            try:
+                if not w.isRunning():
+                    continue
+            except RuntimeError:
+                continue
+            if isinstance(w, DownloadWorker):
+                running_dl += 1
+            elif isinstance(w, (UploadWorker, SubtitleUploadWorker, PendingSubtitleBatchWorker)):
+                running_up += 1
+        if running_dl or getattr(self, "_download_worker_running", False):
+            items.append("正在下载（%d 个队列）" % max(1, running_dl))
+        queued = sum(1 for q in getattr(self, "_download_queue", []) or []
+                     if (q.get("state") or "等待中") not in ("成功", "失败"))
+        if queued:
+            items.append("下载队列中未完成 %d 项" % queued)
+        if running_up:
+            items.append("正在上传 / 补传字幕（%d 个任务）" % running_up)
+        if getattr(self, "_pending_tasks", []):
+            items.append("待补传字幕队列 %d 项（关闭后队列保留，重开自动继续检查）"
+                         % len(self._pending_tasks))
+        if getattr(self, "_auto_retry_failed", False):
+            items.append("「一直重试直到全部成功」自动重跑进行中")
+        if getattr(self, "_shutdown_deadline", 0):
+            m, s = divmod(max(0, int(self._shutdown_deadline - time.time())), 60)
+            items.append("自动关机倒计时剩余 %02d:%02d（退出将取消关机）" % (m, s))
+        return items
+
+    def _start_shutdown_countdown(self):
+        """所有任务结束后启动 5 分钟自动关机倒计时，期间可取消。"""
+        self._shutdown_deadline = time.time() + 300
+        # 独立窗口：主窗口隐藏到托盘后倒计时窗口仍可见、可点「取消关机」
+        dlg = ShutdownCountdownDialog(None)
+        dlg.cancel_requested.connect(lambda: self._cancel_shutdown("用户点击取消关机"))
+        dlg.set_remaining(300)
+        self._shutdown_dialog = dlg
+        dlg.show()
+        dlg.raise_()
+        self.log("所有下载 / 上传任务已结束，5 分钟后自动关机（倒计时窗口可取消）")
+        self.notify("所有任务已结束，5 分钟后自动关机（倒计时窗口可取消）", "warn")
+        self.desktop_notify("即将自动关机", "所有任务已结束，5 分钟后自动关机，可点击窗口取消", "warn")
+
+    def _cancel_shutdown(self, reason="", silent=False):
+        """取消正在进行的自动关机倒计时。"""
+        if not getattr(self, "_shutdown_deadline", 0) and self._shutdown_dialog is None:
+            return
+        self._shutdown_deadline = 0
+        dlg = self._shutdown_dialog
+        self._shutdown_dialog = None
+        if dlg is not None:
+            try:
+                dlg.cancel_requested.disconnect()
+            except Exception:
+                pass
+            try:
+                dlg.close()
+            except Exception:
+                pass
+        if not silent:
+            msg = "已取消自动关机" + ("（%s）" % reason if reason else "")
+            self.log(msg)
+            self.notify(msg)
+
+    def _execute_shutdown(self):
+        self._shutdown_deadline = 0
+        dlg = self._shutdown_dialog
+        self._shutdown_dialog = None
+        if dlg is not None:
+            try:
+                dlg.cancel_requested.disconnect()
+            except Exception:
+                pass
+            try:
+                dlg.close()
+            except Exception:
+                pass
+        self.log("所有任务已结束，执行自动关机...")
+        try:
+            if os.name == "nt":
+                subprocess.Popen(["shutdown", "/s", "/t", "0", "/c",
+                                  "YT2Bili：所有任务已结束，自动关机"])
+            else:
+                subprocess.Popen(["shutdown", "-h", "now"])
+        except Exception as e:
+            self.log("执行自动关机命令失败: %s" % e, "error")
+            self.notify("自动关机命令执行失败: %s" % e, "error")
+            return
+        self._force_quit = True
+        self.close()
+
+    def _on_shutdown_tick(self):
+        """每秒检查：任务活跃状态下降沿触发 5 分钟倒计时；倒计时期间可取消或继续执行。"""
+        if getattr(self, "_shutdown_deadline", 0):
+            if self._has_active_tasks():
+                self._cancel_shutdown("检测到新的下载 / 上传任务")
+                return
+            remain = self._shutdown_deadline - time.time()
+            if remain <= 0:
+                self._execute_shutdown()
+            elif self._shutdown_dialog is not None:
+                self._shutdown_dialog.set_remaining(remain)
+            return
+        if self._has_active_tasks():
+            self._had_active_tasks = True
+            return
+        if self._had_active_tasks:
+            self._had_active_tasks = False
+            if self.chk_auto_shutdown.isChecked():
+                self._start_shutdown_countdown()
+
     def closeEvent(self, event):
+        # 开关开启且托盘可用：仅隐藏主窗口、保留托盘，后台任务/定时器继续运行，不弹窗提示
+        if (not getattr(self, "_force_quit", False)
+                and getattr(self, "chk_close_to_tray", None) is not None
+                and self.chk_close_to_tray.isChecked()
+                and getattr(self, "_tray_icon", None) is not None):
+            try:
+                self._save_config()
+            except Exception:
+                pass
+            self.hide()
+            event.ignore()
+            return
+        self._force_quit = False
+        items = self._unfinished_task_summary()
+        if items:
+            ret = QMessageBox.question(
+                self, "有未完成的任务",
+                "检测到以下未完成的任务：\n  - %s\n\n"
+                "现在退出会中断正在进行的下载 / 上传（下载队列状态会保留，重开后可重跑失败任务）。\n"
+                "确定要退出吗？" % "\n  - ".join(items),
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            if ret != QMessageBox.Yes:
+                event.ignore()
+                return
+        self._auto_retry_failed = False
+        if getattr(self, "_shutdown_deadline", 0):
+            self._cancel_shutdown("软件退出", silent=True)
         self._save_config()
         self._save_search_results()
+        try:
+            self._shutdown_tick.stop()
+        except Exception:
+            pass
         try:
             if getattr(self, "_pending_timer", None) is not None:
                 self._pending_timer.stop()
@@ -1151,6 +1479,8 @@ class MainWindow(QMainWindow):
         try:
             if getattr(self, "_tray_icon", None) is not None:
                 self._tray_icon.hide()
+                self._tray_icon.deleteLater()
+                self._tray_icon = None
         except Exception:
             pass
         try:
@@ -1177,9 +1507,13 @@ class MainWindow(QMainWindow):
                 vid = r[4] or ""
                 if not vid:
                     continue
-                entry = status.setdefault(vid, {"downloaded": False, "uploaded": False, "bvid": ""})
+                entry = status.setdefault(vid, {"downloaded": False, "uploaded": False,
+                                                "bvid": "", "local_path": ""})
                 if "下载" in action and "上传" not in action and (r[3] or "") == "成功":
                     entry["downloaded"] = True
+                    lp = (r[7] or "").strip()
+                    if lp and not entry["local_path"]:
+                        entry["local_path"] = lp
                 if "上传" in action and "字幕" not in action and (r[3] or "") == "成功":
                     entry["uploaded"] = True
                     bvid = (r[8] or "").strip()
@@ -1427,8 +1761,13 @@ class MainWindow(QMainWindow):
             act_show = menu.addAction("显示主窗口")
             act_show.triggered.connect(self._show_from_tray)
             menu.addSeparator()
+            for idx, tab_title in enumerate(("① 搜索与下载", "② 上传到 B站", "③ 日志记录")):
+                act_tab = menu.addAction("切换到 " + tab_title)
+                act_tab.triggered.connect(
+                    lambda _checked=False, i=idx: self._show_tab_from_tray(i))
+            menu.addSeparator()
             act_quit = menu.addAction("退出")
-            act_quit.triggered.connect(self.close)
+            act_quit.triggered.connect(self._quit_from_tray)
             tray.setContextMenu(menu)
             tray.activated.connect(self._on_tray_activated)
             tray.show()
@@ -1440,6 +1779,20 @@ class MainWindow(QMainWindow):
         self.showNormal()
         self.raise_()
         self.activateWindow()
+
+    def _show_tab_from_tray(self, idx):
+        """从托盘菜单显示主窗口并切换到指定标签页。"""
+        self._show_from_tray()
+        try:
+            if 0 <= idx < self.tabs.count():
+                self.tabs.setCurrentIndex(idx)
+        except Exception:
+            pass
+
+    def _quit_from_tray(self):
+        """托盘菜单「退出」：真正退出程序（不受「关闭窗口后台运行」影响）。"""
+        self._force_quit = True
+        self.close()
 
     def _on_tray_activated(self, reason):
         if reason in (QSystemTrayIcon.Trigger, QSystemTrayIcon.DoubleClick):
@@ -1882,7 +2235,7 @@ class MainWindow(QMainWindow):
             webbrowser.open(self.search_results[row]["url"])
 
     def show_table_context_menu(self, pos):
-        """视频列表右键菜单：复制地址 / 复制标题 / 打开浏览器。"""
+        """搜索结果右键菜单：复制地址/标题，按情况提供本地路径与 B站地址操作。"""
         item = self.table.itemAt(pos)
         if not item:
             return
@@ -1890,27 +2243,48 @@ class MainWindow(QMainWindow):
         if row < 0 or row >= len(self.search_results):
             return
         v = self.search_results[row]
+        vid = (v.get("id") or "").strip()
+        self._load_video_status()
+        s = self._video_status.get(vid, {})
+        path = (s.get("local_path") or "").strip()
+        if not path:
+            for e in getattr(self, "_local_entries", []):
+                if vid and (e.get("video_id") or "") == vid and (e.get("local_path") or "").strip():
+                    path = e["local_path"].strip()
+                    break
+        bi_url = self._bili_video_url(s.get("bvid"))
         menu = QMenu(self)
         act_url = menu.addAction("复制视频地址")
         act_title = menu.addAction("复制标题")
         act_open = menu.addAction("在浏览器打开")
         menu.addSeparator()
         act_copy_all = menu.addAction("复制地址+标题")
+        act_copy_path = act_open_dir = act_open_bi = None
+        if path:
+            menu.addSeparator()
+            act_copy_path = menu.addAction("复制本地路径")
+            if os.path.isfile(path) or os.path.isdir(os.path.dirname(path)):
+                act_open_dir = menu.addAction("打开所在文件夹")
+        if bi_url:
+            menu.addSeparator()
+            act_open_bi = menu.addAction("在浏览器打开Bilibili地址")
         chosen = menu.exec(self.table.viewport().mapToGlobal(pos))
-        from PySide6.QtWidgets import QApplication as _QA
-        clipboard = _QA.clipboard()
+        if chosen is None:
+            return
         if chosen == act_url:
-            clipboard.setText(v["url"])
-            self.notify("已复制视频地址")
+            self._copy_text(v.get("url", ""), "已复制视频地址")
         elif chosen == act_title:
-            clipboard.setText(v["title"])
-            self.notify("已复制标题")
+            self._copy_text(v.get("title", ""), "已复制标题")
         elif chosen == act_open:
-            webbrowser.open(v["url"])
-            self.notify("已在浏览器打开")
+            self._open_url_in_browser(v.get("url", ""), "视频地址")
         elif chosen == act_copy_all:
-            clipboard.setText("%s\n%s" % (v["title"], v["url"]))
-            self.notify("已复制标题+地址")
+            self._copy_text("%s\n%s" % (v.get("title", ""), v.get("url", "")), "已复制标题+地址")
+        elif chosen == act_copy_path:
+            self._copy_text(path, "已复制本地路径")
+        elif chosen == act_open_dir:
+            self._open_local_folder(path)
+        elif chosen == act_open_bi:
+            self._open_url_in_browser(bi_url, "Bilibili 地址")
 
     def select_all(self, checked):
         for row in range(self.table.rowCount()):
@@ -2004,7 +2378,7 @@ class MainWindow(QMainWindow):
         self._render_search_results(results)
         self._save_search_results()
         if results:
-            self.log("搜索完成，共 %d 条（右键可复制地址；双击打开浏览器；状态列根据永久记录自动标记）" % len(results))
+            self.log("搜索完成，共 %d 条（右键可复制地址/标题/本地路径、打开所在文件夹或Bilibili地址；双击打开浏览器；状态列根据永久记录自动标记）" % len(results))
         else:
             self.notify("没有搜索到视频：请检查关键词、时间过滤器，或查看日志窗口（③ 日志记录）里的提示", "warn")
 
@@ -2057,7 +2431,7 @@ class MainWindow(QMainWindow):
         self.apply_filter()
         self._update_quality_combo_for_row(self._current_table_row())
         if results:
-            self.log("搜索完成，共 %d 条（右键可复制地址；双击打开浏览器；状态列根据永久记录自动标记）" % len(results))
+            self.log("搜索完成，共 %d 条（右键可复制地址/标题/本地路径、打开所在文件夹或Bilibili地址；双击打开浏览器；状态列根据永久记录自动标记）" % len(results))
         else:
             self.notify("没有搜索到视频：请检查关键词、时间过滤器，或查看日志窗口（③ 日志记录）里的提示", "warn")
 
@@ -2099,7 +2473,7 @@ class MainWindow(QMainWindow):
         subtitle_mode = self.cb_subtitle.currentData() or "none"
         w = DownloadWorker(selected, save_dir, proxy, self.current_cookie_file(),
                            browser, quality=default_quality, subtitle_mode=subtitle_mode,
-                           max_attempts=self.sp_retries.value())
+                           max_attempts=self.sp_retries.value(), task_id=self._next_task_id())
         self._bind_download_worker(w)
         w.start()
 
@@ -2114,16 +2488,23 @@ class MainWindow(QMainWindow):
         w.queue_changed.connect(self._on_download_queue_changed)
         self._download_fail_count = 0
         self._download_batch_total = len(getattr(w, "videos", []) or [])
+        self._download_queue_settings = dict(getattr(w, "settings", {}) or {})
+        self._download_worker_running = True
         self.workers.append(w)
         self._set_download_queue(w.queue_snapshot())
 
     def _on_download_queue_changed(self, queue):
         self._set_download_queue(queue)
 
+    def _download_queue_path(self):
+        return os.path.join(data_dir(), "download_queue.json")
+
     def _set_download_queue(self, queue):
         self._download_queue = [dict(x) for x in (queue or [])]
+        self._save_download_queue()
         if self._queue_dialog is not None and self._queue_dialog.isVisible():
-            self._queue_dialog.set_queue(self._download_queue)
+            self._queue_dialog.set_queue(self._download_queue,
+                                         running=self._download_worker_running)
         total = len(self._download_queue)
         if total:
             done = sum(1 for x in self._download_queue
@@ -2132,13 +2513,127 @@ class MainWindow(QMainWindow):
         else:
             self.btn_queue.setText("查看下载队列")
 
+    def _save_download_queue(self):
+        """把最后一次下载队列快照与运行参数保存到 data/download_queue.json。"""
+        try:
+            payload = {
+                "saved_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "settings": dict(getattr(self, "_download_queue_settings", {}) or {}),
+                "queue": self._download_queue,
+            }
+            path = self._download_queue_path()
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(payload, f, ensure_ascii=False, indent=1)
+            os.replace(tmp, path)
+        except Exception:
+            pass
+
+    def _restore_download_queue(self):
+        """启动时恢复最后一次下载队列；上次关闭时未完成的任务标为失败，便于一键重跑。"""
+        path = self._download_queue_path()
+        if not os.path.isfile(path):
+            return
+        try:
+            with open(path, encoding="utf-8") as f:
+                payload = json.load(f)
+            queue = payload.get("queue") or []
+            if not queue:
+                return
+            self._download_queue_settings = dict(payload.get("settings") or {})
+            interrupted = 0
+            for q in queue:
+                if q.get("state") not in ("成功", "失败"):
+                    prev = q.get("state") or "未知"
+                    q["state"] = "失败"
+                    q["detail"] = ("%s；软件关闭时任务未完成（原状态：%s），可重新运行失败任务"
+                                   % (str(q.get("detail") or "").strip(), prev))[:220]
+                    interrupted += 1
+            self._download_worker_running = False
+            self._set_download_queue(queue)
+            self.log("已恢复上次下载队列 %d 项（保存于 %s%s）" % (
+                len(queue), payload.get("saved_at", "未知"),
+                ("；其中 %d 项因软件关闭中断，已标为失败" % interrupted) if interrupted else ""))
+        except Exception as e:
+            self.log("恢复上次下载队列失败（已忽略）: %s" % e, "warn")
+
     def show_download_queue(self):
         if self._queue_dialog is None:
             self._queue_dialog = DownloadQueueDialog(self)
-        self._queue_dialog.set_queue(getattr(self, "_download_queue", []))
+            self._queue_dialog.retry_failed_requested.connect(self.retry_failed_downloads)
+            self._queue_dialog.chk_retry_until_done.toggled.connect(self._on_auto_retry_toggled)
+        if getattr(self, "_auto_retry_failed", False):
+            self._queue_dialog.chk_retry_until_done.blockSignals(True)
+            self._queue_dialog.chk_retry_until_done.setChecked(True)
+            self._queue_dialog.chk_retry_until_done.blockSignals(False)
+        self._queue_dialog.set_queue(getattr(self, "_download_queue", []),
+                                     running=self._download_worker_running)
         self._queue_dialog.show()
         self._queue_dialog.raise_()
         self._queue_dialog.activateWindow()
+
+    def _on_auto_retry_toggled(self, on):
+        """取消「一直重试直到全部成功」勾选时，停止后续自动重跑。"""
+        if not on and getattr(self, "_auto_retry_failed", False):
+            self._auto_retry_failed = False
+            self.log("已取消「一直重试直到全部成功」：本轮结束后不再自动重跑")
+
+    def _auto_retry_next_batch(self):
+        """自动重跑链：上一轮结束后若仍有失败项，用新的任务ID继续重跑。"""
+        if not getattr(self, "_auto_retry_failed", False) or self._download_worker_running:
+            return
+        if not any(q.get("state") == "失败" for q in getattr(self, "_download_queue", [])):
+            self._auto_retry_failed = False
+            return
+        self.retry_failed_downloads(auto_repeat=True)
+
+    def retry_failed_downloads(self, auto_repeat=False):
+        """把最后一次队列中失败的条目组成新的下载队列执行，并同步刷新队列窗口。
+
+        auto_repeat=True 时启用「一直重试直到全部成功」：每轮结束后自动重跑剩余失败项。
+        """
+        if self._download_worker_running:
+            self.notify("当前下载队列正在运行，请等待结束后再重跑失败任务", "warn")
+            return
+        failed = [q for q in getattr(self, "_download_queue", [])
+                  if q.get("state") == "失败"]
+        if not failed:
+            self._auto_retry_failed = False
+            self.notify("当前队列没有失败任务", "warn")
+            return
+        self._auto_retry_failed = bool(auto_repeat)
+        # 自动重跑链中本轮成功了部分条目，未成功的条目会继续以新任务ID重试
+        videos = []
+        for q in failed:
+            v = dict(q.get("video") or {})
+            v["id"] = v.get("id") or q.get("id", "")
+            v["title"] = v.get("title") or q.get("title") or v["id"] or "视频"
+            v["url"] = v.get("url") or q.get("url", "")
+            v["channel"] = v.get("channel") or q.get("channel", "")
+            videos.append(v)
+        st = dict(getattr(self, "_download_queue_settings", {}) or {})
+        save_dir = st.get("save_dir") or self.ed_save_dir.text().strip() or os.path.join(app_dir(), "downloads")
+        proxy = st.get("proxy", self.current_proxy())
+        cookies_file = st.get("cookies_file", self.current_cookie_file())
+        browser = st.get("cookies_from_browser", self.current_browser())
+        quality = st.get("quality") or self._quality_key or "best"
+        subtitle_mode = st.get("subtitle_mode") or self.cb_subtitle.currentData() or "none"
+        max_attempts = int(st.get("max_attempts") or self.sp_retries.value())
+        new_task_id = self._next_task_id()
+        suffix = "（一直重试直到全部成功已开启）" if self._auto_retry_failed else ""
+        self.begin_log_group("重新运行下载失败任务 #%d（%d 个）%s" % (new_task_id, len(videos), suffix))
+        for v in videos:
+            self.log("重新运行失败任务: 《%s》 %s" % (v["title"][:40], v["url"]))
+        self.log("保存目录: %s | 清晰度: %s | 字幕: %s | 重试: %d 次 | 网络方式: %s" % (
+            save_dir, QUALITY_LABELS.get(quality, quality), subtitle_mode, max_attempts,
+            "直连" if not proxy else ("代理 " + proxy)))
+        self.btn_download.setEnabled(False)
+        self.prog_download.setValue(0)
+        w = DownloadWorker(videos, save_dir, proxy, cookies_file, browser,
+                           quality=quality, subtitle_mode=subtitle_mode,
+                           max_attempts=max_attempts, task_id=new_task_id)
+        self._bind_download_worker(w)
+        w.start()
 
     def on_download_progress(self, pct, txt):
         self.prog_download.setValue(max(0, pct))
@@ -2151,7 +2646,7 @@ class MainWindow(QMainWindow):
         val = "大小 %d 字节%s" % (res.get("size", 0), ("（画质 %s）" % qdesc) if qdesc else "")
         self.history.add("下载", "成功", res.get("video_id", ""), res.get("title", ""),
                          res.get("url", ""), res["path"], detail=val,
-                         channel=res.get("channel", ""))
+                         channel=res.get("channel", ""), task_id=res.get("task_id", ""))
         self.log("已记录下载: %s（画质: %s）" % (os.path.basename(res["path"]), qdesc or "默认"))
         self._refresh_history()   # 同步永久记录列表、本地列表、搜索结果状态列
         title = res.get("title") or res.get("video_id") or os.path.basename(res["path"])
@@ -2163,7 +2658,8 @@ class MainWindow(QMainWindow):
         err = info.get("error") or "未知错误"
         self._download_fail_count = getattr(self, "_download_fail_count", 0) + 1
         self.history.add("下载", "失败", info.get("id", ""), title, info.get("url", ""),
-                         "", detail=err, channel=info.get("channel", ""))
+                         "", detail=err, channel=info.get("channel", ""),
+                         task_id=info.get("task_id", ""))
         self.log("已记录下载失败: 《%s》 %s" % (title, err), "error")
         self._refresh_history()
         self.desktop_notify("下载失败", "《%s》\n%s" % (title, err[:300]), "error")
@@ -2171,6 +2667,8 @@ class MainWindow(QMainWindow):
     def on_download_all_done(self, results):
         self.btn_download.setEnabled(True)
         self.prog_download.setValue(100)
+        self._download_worker_running = False
+        self._set_download_queue(self._download_queue)
         failed = getattr(self, "_download_fail_count", 0)
         total = getattr(self, "_download_batch_total", 0)
         if failed:
@@ -2186,6 +2684,16 @@ class MainWindow(QMainWindow):
             self.desktop_notify("下载批次结束",
                                 "共 %d 个任务：成功 %d，失败 %d" % (total, len(results), failed),
                                 "success" if not failed else "warn")
+        if getattr(self, "_auto_retry_failed", False):
+            if any(q.get("state") == "失败" for q in getattr(self, "_download_queue", [])):
+                if self._queue_dialog is not None:
+                    self._queue_dialog.btn_retry_failed.setEnabled(False)
+                    self._queue_dialog.btn_retry_failed.setToolTip("即将自动重跑剩余失败任务…")
+                self.log("「一直重试直到全部成功」已开启，1 秒后将用新任务ID重跑剩余失败项")
+                QTimer.singleShot(1200, self._auto_retry_next_batch)
+            else:
+                self._auto_retry_failed = False
+                self.log("自动重试结束：所有下载任务已成功")
 
     def _lookup_video_meta(self, path="", video_id=""):
         """从本地视频列表/永久记录里按路径或视频ID找回 url/title/id/channel/bvid。"""
@@ -2552,8 +3060,14 @@ class MainWindow(QMainWindow):
         act_title = menu.addAction("复制标题")
         act_channel = menu.addAction("复制频道名")
         act_open = menu.addAction("在浏览器打开 YouTube 地址")
+        path = (e.get("local_path") or "").strip()
+        act_copy_path = act_open_dir = None
+        if path:
+            act_copy_path = menu.addAction("复制本地路径")
+            if os.path.isfile(path) or os.path.isdir(os.path.dirname(path)):
+                act_open_dir = menu.addAction("打开所在文件夹")
         bvid = (e.get("bvid") or "").strip()
-        bi_url = ("https://www.bilibili.com/video/%s" % bvid) if bvid else ""
+        bi_url = self._bili_video_url(bvid)
         act_bi_open = act_bi_copy = None
         if bi_url:
             act_bi_open = menu.addAction("在浏览器打开Bilibili地址")
@@ -2572,30 +3086,26 @@ class MainWindow(QMainWindow):
             menu.addSeparator()
             act_del = menu.addAction("删除该条目（移除本地已删除记录）")
         chosen = menu.exec(self.tbl_local.viewport().mapToGlobal(pos))
-        from PySide6.QtWidgets import QApplication as _QA
-        clip = _QA.clipboard()
         if chosen is None:
             return
         if chosen == act_fill:
             self.fill_upload_form_from_local(e)
         elif chosen == act_url:
-            clip.setText(e.get("url", ""))
-            self.notify("已复制 YouTube 地址" if e.get("url") else "该条目没有 YouTube 地址")
+            self._copy_text(e.get("url", ""), "已复制 YouTube 地址")
         elif chosen == act_title:
-            clip.setText(e.get("title", ""))
-            self.notify("已复制标题")
+            self._copy_text(e.get("title", ""), "已复制标题")
         elif chosen == act_channel:
-            clip.setText(e.get("channel", ""))
-            self.notify("已复制频道名")
-        elif chosen == act_open and e.get("url"):
-            webbrowser.open(e["url"])
-            self.notify("已在浏览器打开")
+            self._copy_text(e.get("channel", ""), "已复制频道名")
+        elif chosen == act_open:
+            self._open_url_in_browser(e.get("url", ""), "YouTube 地址")
+        elif act_copy_path is not None and chosen == act_copy_path:
+            self._copy_text(path, "已复制本地路径")
+        elif act_open_dir is not None and chosen == act_open_dir:
+            self._open_local_folder(path)
         elif act_bi_open is not None and chosen == act_bi_open:
-            webbrowser.open(bi_url)
-            self.notify("已在浏览器打开B站地址: " + bi_url)
+            self._open_url_in_browser(bi_url, "Bilibili 地址")
         elif act_bi_copy is not None and chosen == act_bi_copy:
-            clip.setText(bi_url)
-            self.notify("已复制Bilibili地址: %s" % bi_url)
+            self._copy_text(bi_url, "已复制Bilibili地址: %s" % bi_url)
         elif act_redl is not None and chosen == act_redl:
             self.redownload_local_entry(e)
         elif chosen == act_sub:
@@ -2651,7 +3161,7 @@ class MainWindow(QMainWindow):
             "直连" if self.chk_no_proxy.isChecked() else ("代理 " + (proxy or "未填写"))))
         w = DownloadWorker([v], save_dir, proxy, self.current_cookie_file(), browser,
                            quality=self._quality_key or "best", subtitle_mode=subtitle_mode,
-                           max_attempts=self.sp_retries.value())
+                           max_attempts=self.sp_retries.value(), task_id=self._next_task_id())
         self._bind_download_worker(w)
         self.notify("已切换到「① 搜索与下载」开始重新下载: %s" % title[:30])
         w.start()
@@ -2686,7 +3196,8 @@ class MainWindow(QMainWindow):
         self.log("补传字幕: %s → BV %s（语言 %s %s）" % (
             os.path.basename(srt), bvid, lan, SUBTITLE_LAN_DOCS.get(lan, lan)))
         proxy = self.current_proxy()
-        w = SubtitleUploadWorker(bvid, srt, cookie, proxy, self.cb_line.currentText(), lan)
+        w = SubtitleUploadWorker(bvid, srt, cookie, proxy, self.cb_line.currentText(), lan,
+                                 task_id=self._next_task_id())
         w.log.connect(self.log)
         w.done.connect(lambda res, entry=e: self.on_subtitle_reupload_done(res, entry))
         w.failed.connect(self.on_subtitle_worker_failed)
@@ -2710,20 +3221,22 @@ class MainWindow(QMainWindow):
             else:
                 hid = self.history.add("上传字幕/B站", "等待", e.get("video_id", ""), e.get("title", ""),
                                        e.get("url", ""), e.get("local_path", ""), bvid=bvid,
-                                       detail=msg, channel=e.get("channel", ""))
+                                       detail=msg, channel=e.get("channel", ""),
+                                       task_id=res.get("task_id", ""))
             self._enqueue_pending_subtitle(
                 bvid, srt, res.get("lan", ""), title=e.get("title", ""),
                 video_id=e.get("video_id", ""), url=e.get("url", ""),
                 local_path=e.get("local_path", ""), channel=e.get("channel", ""),
                 lan_doc=res.get("lan_doc", ""), reason=res.get("state_desc", "") or msg,
-                history_id=hid)
+                history_id=hid, task_id=res.get("task_id", ""))
             self._refresh_history()
             self.log("补传字幕待稿件审核通过后自动上传: " + msg)
             self.notify("字幕暂不能上传（%s），已加入自动补传队列，审核通过后会自动上传" % msg, "warn")
             return
         self.history.add("上传字幕/B站", "成功" if ok else "失败", e.get("video_id", ""),
                          e.get("title", ""), e.get("url", ""), e.get("local_path", ""),
-                         bvid=bvid, detail=msg, channel=e.get("channel", ""))
+                         bvid=bvid, detail=msg, channel=e.get("channel", ""),
+                         task_id=res.get("task_id", ""))
         self._refresh_history()
         self.log(("补传字幕成功: " if ok else "补传字幕失败: ") + msg)
         self.notify(("补传字幕成功: " if ok else "补传字幕失败: ") + msg, "success" if ok else "error")
@@ -2810,7 +3323,7 @@ class MainWindow(QMainWindow):
 
     def _enqueue_pending_subtitle(self, bvid, subtitle_path, lan="", title="", video_id="",
                                   url="", local_path="", channel="", lan_doc="", reason="",
-                                  history_id=None):
+                                  history_id=None, task_id=""):
         """字幕因稿件未过审不能立即上传时，加入待补传队列（持久化到 data/pending_subtitles.json）。"""
         bvid = (bvid or "").strip()
         srt = (subtitle_path or "").strip()
@@ -2832,6 +3345,7 @@ class MainWindow(QMainWindow):
             "local_path": local_path or "", "channel": channel or "",
             "created_ts": now, "next_check": now + 20, "attempts": 0,
             "last_state": reason or "", "history_id": history_id,
+            "task_id": str(task_id or ""),
         }
         self._pending_tasks.append(task)
         self._save_pending_tasks()
@@ -2853,7 +3367,7 @@ class MainWindow(QMainWindow):
         self.history.add("上传字幕/B站", status, task.get("video_id", ""), title,
                          task.get("url", ""), task.get("local_path", ""),
                          bvid=task.get("bvid", ""), detail=detail,
-                         channel=task.get("channel", ""))
+                         channel=task.get("channel", ""), task_id=task.get("task_id", ""))
         return False
 
     def _update_pending_wait_detail(self, task, detail):
@@ -3072,11 +3586,13 @@ class MainWindow(QMainWindow):
         self.prog_upload.setValue(0)
         self.prog_publish.setValue(0)
         self._upload_title = meta["title"]
+        data["task_id"] = self._next_task_id()
         self._upload_ctx = dict(data)
         self._upload_meta = dict(meta)
         w = UploadWorker(data["path"], cookie, meta, proxy, self.cb_line.currentText(),
                          want_subtitle=self.chk_subtitle.isChecked(),
-                         subtitle_path=manual_sub if self.chk_subtitle.isChecked() else "")
+                         subtitle_path=manual_sub if self.chk_subtitle.isChecked() else "",
+                         task_id=data["task_id"])
         w.log.connect(self.log)
         w.upload_progress.connect(self.on_upload_progress)
         w.publish_progress.connect(self.on_publish_progress)
@@ -3101,9 +3617,10 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
         title = (getattr(self, "_upload_title", "") or self.ed_title.text().strip() or "视频")
+        task_id = result.get("task_id") or data.get("task_id", "")
         self.history.add("上传/B站", "成功", data.get("id", ""), title,
                          data.get("url", ""), data["path"], bvid=bvid, detail="投稿成功",
-                         channel=data.get("channel", ""))
+                         channel=data.get("channel", ""), task_id=task_id)
         # 可选字幕步骤的结果（失败不影响视频投稿成功）
         sub = result.get("_subtitle") or {}
         sub_note = ""
@@ -3118,12 +3635,14 @@ class MainWindow(QMainWindow):
                 srt = sub.get("path") or ""
                 hid = self.history.add("上传字幕/B站", "等待", data.get("id", ""), title,
                                        data.get("url", ""), data["path"], bvid=bvid,
-                                       detail=smsg, channel=data.get("channel", ""))
+                                       detail=smsg, channel=data.get("channel", ""),
+                                       task_id=task_id)
                 task = self._enqueue_pending_subtitle(
                     bvid, srt, sub.get("lan", ""), title=title,
                     video_id=data.get("id", ""), url=data.get("url", ""),
                     local_path=data["path"], channel=data.get("channel", ""),
-                    lan_doc=sub.get("lan_doc", ""), reason=state_desc, history_id=hid)
+                    lan_doc=sub.get("lan_doc", ""), reason=state_desc, history_id=hid,
+                    task_id=task_id)
                 if task:
                     self.log("字幕待补传: " + smsg)
                     sub_note = "；字幕：稿件%s，通过审核后自动补传" % state_desc
@@ -3135,7 +3654,7 @@ class MainWindow(QMainWindow):
                 self.history.add("上传字幕/B站", "成功" if ok_sub else "失败",
                                  data.get("id", ""), title, data.get("url", ""), data["path"],
                                  bvid=bvid, detail="%s %s" % (sub.get("lan") or "", smsg),
-                                 channel=data.get("channel", ""))
+                                 channel=data.get("channel", ""), task_id=task_id)
                 self.log(("字幕上传成功: " if ok_sub else "字幕上传失败: ") + smsg)
                 sub_note = "；字幕：" + smsg
         self._refresh_history()
@@ -3161,7 +3680,8 @@ class MainWindow(QMainWindow):
             meta_text = ""
         self.history.add("上传/B站", "失败", ctx.get("id", ""), title,
                          ctx.get("url", ""), ctx.get("path", ""),
-                         detail=msg, channel=ctx.get("channel", ""), meta=meta_text)
+                         detail=msg, channel=ctx.get("channel", ""), meta=meta_text,
+                         task_id=ctx.get("task_id", ""))
         self._refresh_history()
         self.refresh_local_videos()
         self._load_video_status()
@@ -3182,13 +3702,14 @@ class MainWindow(QMainWindow):
             "status": values[2] or "",
             "action": values[1] or "",
             "detail": values[8] if len(values) > 8 else "",
+            "task_id": values[11] if len(values) > 11 else "",
         }
         if key in mapping:
             hay = str(mapping[key]).lower()
         else:
-            hay = " ".join(str(values[i] or "") for i in (1, 2, 3, 4, 7)).lower()
-            if len(values) > 8:
-                hay += " " + str(values[8] or "").lower()
+            # 全部字段：时间/动作/结果/视频ID/标题/链接/本地路径/BV号/详情/频道/任务ID
+            hay = " ".join(str(values[i] or "") for i in (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11)
+                           if i < len(values)).lower()
         return all(t in hay for t in tokens)
 
     def _refresh_history(self):
@@ -3217,8 +3738,9 @@ class MainWindow(QMainWindow):
             rec_id = row[0]
             values = row[1:]   # id 之后：ts,action,status,video_id,title,url,local_path,bvid,detail
             self._history_ids.append(rec_id)
-            # 表格显示 7 列：时间,动作,结果,视频ID,标题,本地路径,BV号（对应 values 索引 0,1,2,3,4,6,7）
-            display = [values[0], values[1], values[2], values[3], values[4], values[6], values[7]]
+            # 表格显示 8 列：时间,动作,结果,视频ID,标题,本地路径,BV号,任务ID
+            task_id = values[11] if len(values) > 11 else ""
+            display = [values[0], values[1], values[2], values[3], values[4], values[6], values[7], task_id]
             detail = values[8] if len(values) > 8 else ""
             tips = [
                 "记录时间：%s" % (values[0] or ""),
@@ -3228,6 +3750,8 @@ class MainWindow(QMainWindow):
                 ("标题：\n%s" % values[4]) if values[4] else "无标题",
                 ("本地路径：\n%s" % values[6]) if values[6] else "无本地路径",
                 ("B站稿件 BV号：%s" % values[7]) if values[7] else "无 BV号",
+                ("批次任务ID：#%s（同一次下载队列/同一上传任务共用，重跑为新ID）" % task_id)
+                if task_id else "无任务ID（旧版本记录）",
             ]
             for j, val in enumerate(display):
                 color = None
@@ -3252,6 +3776,7 @@ class MainWindow(QMainWindow):
             "local_path": r[7] or "", "bvid": r[8] or "", "detail": r[9] or "",
             "channel": (r[10] if len(r) > 10 else "") or "",
             "meta": (r[11] if len(r) > 11 else "") or "",
+            "task_id": (r[12] if len(r) > 12 else "") or "",
         }
 
     @staticmethod
@@ -3269,14 +3794,40 @@ class MainWindow(QMainWindow):
         a = rec.get("action") or ""
         return "上传" in a and "字幕" in a and (rec.get("status") or "") == "失败"
 
+    @staticmethod
+    def _bili_video_url(bvid):
+        """由 BV 号构造 B站稿件地址；无 BV 号返回空串。"""
+        bvid = (bvid or "").strip()
+        return ("https://www.bilibili.com/video/%s" % bvid) if bvid else ""
+
+    def _copy_text(self, text, ok_msg="已复制到剪贴板"):
+        """所有右键菜单统一的剪贴板复制动作；内容为空时给出提醒。"""
+        text = str(text or "")
+        if not text.strip():
+            self.notify("没有可复制的内容", "warn")
+            return False
+        QApplication.clipboard().setText(text)
+        self.notify(ok_msg)
+        return True
+
+    def _open_url_in_browser(self, url, label="地址"):
+        """所有右键菜单统一的浏览器打开动作（带日志与状态栏提示）。"""
+        url = (url or "").strip()
+        if not url:
+            self.notify("没有可打开的%s" % label, "warn")
+            return False
+        webbrowser.open(url)
+        self.log("已在浏览器打开 %s: %s" % (label, url))
+        self.notify("已在浏览器打开 %s" % label)
+        return True
+
     def _history_links(self, rec):
         """取一条永久记录里可用的链接/路径：YouTube 地址、本地路径、B站地址。"""
         url = (rec.get("url") or "").strip()
         if not url and (rec.get("video_id") or "").strip():
             url = "https://www.youtube.com/watch?v=" + rec["video_id"].strip()
         path = (rec.get("local_path") or "").strip()
-        bvid = (rec.get("bvid") or "").strip()
-        bi_url = ("https://www.bilibili.com/video/%s" % bvid) if bvid else ""
+        bi_url = self._bili_video_url(rec.get("bvid"))
         return url, path, bi_url
 
     def _open_local_folder(self, path):
@@ -3311,35 +3862,22 @@ class MainWindow(QMainWindow):
             return False
 
     def _handle_history_link_action(self, chosen, acts, url, path, bi_url):
-        """处理永久记录右键菜单里复制/打开的菜单项；命中返回 True。"""
+        """处理永久记录右键菜单里复制/打开的菜单项（复用通用动作）；命中返回 True。"""
         if not chosen or not acts:
             return False
-        clip = QApplication.clipboard()
         if chosen == acts.get("copy_yt"):
-            clip.setText(url)
-            self.notify("已复制 YouTube 地址")
-            return True
+            return self._copy_text(url, "已复制 YouTube 地址")
         if chosen == acts.get("open_yt"):
-            webbrowser.open(url)
-            self.log("已在浏览器打开 YouTube 地址: " + url)
-            self.notify("已在浏览器打开 YouTube 地址")
-            return True
+            return self._open_url_in_browser(url, "YouTube 地址")
         if chosen == acts.get("copy_path"):
-            clip.setText(path)
-            self.notify("已复制本地路径")
-            return True
+            return self._copy_text(path, "已复制本地路径")
         if chosen == acts.get("open_dir"):
             self._open_local_folder(path)
             return True
         if chosen == acts.get("copy_bi"):
-            clip.setText(bi_url)
-            self.notify("已复制Bilibili地址: %s" % bi_url)
-            return True
+            return self._copy_text(bi_url, "已复制Bilibili地址: %s" % bi_url)
         if chosen == acts.get("open_bi"):
-            webbrowser.open(bi_url)
-            self.log("已在浏览器打开B站地址: " + bi_url)
-            self.notify("已在浏览器打开B站地址: " + bi_url)
-            return True
+            return self._open_url_in_browser(bi_url, "B站地址")
         return False
 
     def show_history_context_menu(self, pos):
@@ -3445,7 +3983,7 @@ class MainWindow(QMainWindow):
             "直连" if self.chk_no_proxy.isChecked() else ("代理 " + (proxy or "未填写"))))
         w = DownloadWorker(videos, save_dir, proxy, self.current_cookie_file(), browser,
                            quality=self._quality_key or "best", subtitle_mode=subtitle_mode,
-                           max_attempts=self.sp_retries.value())
+                           max_attempts=self.sp_retries.value(), task_id=self._next_task_id())
         self._bind_download_worker(w)
         w.start()
 
@@ -3498,7 +4036,8 @@ class MainWindow(QMainWindow):
         self._upload_title = title
         self._upload_meta = dict(meta)
         data = {"id": rec.get("video_id", ""), "url": rec.get("url", ""), "path": path,
-                "channel": rec.get("channel", ""), "title": title}
+                "channel": rec.get("channel", ""), "title": title,
+                "task_id": self._next_task_id()}
         self._upload_ctx = dict(data)
         self.btn_upload.setEnabled(False)
         self.prog_upload.setValue(0)
@@ -3509,7 +4048,8 @@ class MainWindow(QMainWindow):
             self.log("该失败记录未保存当时投稿设置，已套用当前界面设置重传，请留意标题/简介/标签/分区", "warn")
         self.log("重新上传: 《%s》 %s" % (title, path))
         w = UploadWorker(path, cookie, meta, self.current_proxy(), self.cb_line.currentText(),
-                         want_subtitle=want_subtitle, subtitle_path=subtitle_path)
+                         want_subtitle=want_subtitle, subtitle_path=subtitle_path,
+                         task_id=data["task_id"])
         w.log.connect(self.log)
         w.upload_progress.connect(self.on_upload_progress)
         w.publish_progress.connect(self.on_publish_progress)
@@ -3591,6 +4131,9 @@ class MainWindow(QMainWindow):
             self.notify("记录已导出到: " + path)
 
     def on_worker_failed(self, msg):
+        self._download_worker_running = False
+        self._auto_retry_failed = False
+        self._set_download_queue(self._download_queue)
         self.btn_search.setEnabled(True)
         self.btn_search.setText("搜索 YouTube")
         self.btn_download.setEnabled(True)
