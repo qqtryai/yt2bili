@@ -275,6 +275,18 @@ class UploadWorker(BaseWorker):
         return r
 
 
+class PublishTimeWorker(BaseWorker):
+    """投稿成功后异步查询 B站实际发布时间 pubdate，用于校准实时发布记录。"""
+
+    def __init__(self, bvid, cookie_text, line="AUTO"):
+        super().__init__()
+        self.bvid = bvid
+        self.client = BiliClient(cookie_text, line, None, self.log.emit)
+
+    def work(self):
+        return {"bvid": self.bvid, "pubdate": self.client.video_pubdate(self.bvid)}
+
+
 class SubtitleUploadWorker(BaseWorker):
     """给已上传的稿件补传字幕（视频同目录下的同名 SRT）。"""
 

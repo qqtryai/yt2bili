@@ -377,6 +377,23 @@ class BiliClient:
         aid, cid, state_desc, state, dtime = self._get_subtitle_target(bvid)
         return state, state_desc, aid, cid, dtime
 
+    def video_pubdate(self, bvid):
+        """按 BV 号查询 B站实际发布时间（Unix 秒）；稿件未公开或查询失败返回 0。
+
+        用于实时发布视频：投稿成功时 B站 submit 不返回发布时间，审核通过后
+        公开接口 data.pubdate 才是真实的发布时间，拿到后回填永久记录 meta。
+        """
+        if not bvid:
+            return 0
+        try:
+            r = self.session.get("https://api.bilibili.com/x/web-interface/view",
+                                 params={"bvid": bvid}, timeout=15).json()
+            if r.get("code") == 0:
+                return int((r.get("data") or {}).get("pubdate") or 0)
+        except Exception as e:
+            self._log("查询稿件发布时间失败: %s" % e)
+        return 0
+
     @staticmethod
     def is_scheduled_waiting(state, state_desc=""):
         """稿件已过审但处于定时发布等待期（实测 state=-40，state_desc='通过审核，等待发布'）。"""
@@ -594,6 +611,9 @@ class BiliClient:
         url = "https://member.bilibili.com/x/vu/web/add?csrf=%s" % self.csrf
         r = self.session.post(url, json=payload, timeout=30).json()
         if r.get("code") == 0:
+            # 回传 B站实际生效的定时时间（超出 2小时~15天 时上面已改为立即发布=0），
+            # 供永久记录「定时发布时间」列准确显示，避免按用户填写值误判。
+            r["_dtime_effective"] = int(payload.get("dtime") or 0)
             self._log("投稿成功: %s" % r.get("data", {}))
             return r
         raise BiliError("投稿失败: %s" % r)

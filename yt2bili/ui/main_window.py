@@ -32,8 +32,11 @@ from ..backend.youtube_client import (
 )
 from ..backend.subtitle import find_srt_for_video, detect_subtitle_lan, SUBTITLE_LAN_DOCS
 from .workers import (SearchWorker, DownloadWorker, VerifyWorker, UploadWorker,
-                      ProbeWorker, SubtitleUploadWorker, PendingSubtitleBatchWorker)
+                      ProbeWorker, SubtitleUploadWorker, PendingSubtitleBatchWorker,
+                      PublishTimeWorker)
 from .toast import ToastManager
+from .input_history import HistoryComboBox, InputHistoryStore
+from .tray_status import TrayStatusController
 
 # 下载设置「清晰度」的基础预设（未查询过清晰度/未单独选择的视频使用；默认最高画质）
 COARSE_QUALITIES = [
@@ -362,6 +365,11 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(APP_TITLE)
         self.resize(1180, 860)
         self.history = HistoryStore()
+        try:
+            self.history.backfill_scheduled_detail()
+        except Exception:
+            pass
+        self.input_history = InputHistoryStore(os.path.join(data_dir(), "input_history.json"))
         self.cfg_store = ConfigStore()
         self.cfg = self.cfg_store.load()
         self.search_results = []
@@ -373,9 +381,12 @@ class MainWindow(QMainWindow):
         self._history_rows = []
         self._local_visible = []
         self._tray_icon = None
+        self._tray_status = None
+        self._tray_status_action = None
         icon_path = app_icon_path()
+        self._app_icon = QIcon(icon_path) if icon_path else QIcon()
         if icon_path:
-            self.setWindowIcon(QIcon(icon_path))
+            self.setWindowIcon(self._app_icon)
         # 日志分组：一次按钮操作 = 一个组，同组同背景色，组间交替双色
         self._log_group_index = -1
         self._log_bg = "#FFFFFF"
@@ -398,9 +409,14 @@ class MainWindow(QMainWindow):
         self._had_active_tasks = False
         self._shutdown_tick = QTimer(self)
         self._shutdown_tick.timeout.connect(self._on_shutdown_tick)
+        # 每 30 秒只重绘两个列表的「发布时间」列：到点自动由红转绿，不重建整表
+        self._history_sched_timer = QTimer(self)
+        self._history_sched_timer.timeout.connect(self._refresh_publish_columns)
         self._queue_dialog = None
         self._download_batch_total = 0
         self._history_view_rows = []      # 历史表格当前显示行（已按筛选）
+        self._publish_color_state = {}    # 记录ID -> 发布时间是否已到（用于只重绘变化行）
+        self._local_publish_state = {}    # 本地列表行号 -> 发布时间是否已到
         self._upload_meta = {}            # 本次投稿设置（失败时写入永久记录，供右键重传）
 
         self._build_ui()
@@ -415,6 +431,7 @@ class MainWindow(QMainWindow):
         self._restore_download_queue()
         self._init_pending_subtitles()
         self._shutdown_tick.start(1000)
+        self._history_sched_timer.start(30000)
 
     # ==================== UI 构建 ====================
     def _build_ui(self):
@@ -507,7 +524,7 @@ class MainWindow(QMainWindow):
         s.setHorizontalSpacing(6)
         s.setVerticalSpacing(3)
         s.addWidget(QLabel("关键词 / 视频地址:"), 0, 0)
-        self.ed_keyword = QLineEdit("d2r speedrun")
+        self.ed_keyword = HistoryComboBox(self.input_history, "keyword", self, "d2r speedrun")
         self.ed_keyword.setPlaceholderText("关键词，或直接粘贴 YouTube 视频地址（youtu.be/xxx、m.youtube.com/watch?v=xxx 等）")
         self.ed_keyword.setToolTip(
             "1) 普通关键词：在 YouTube 搜索；\n"
@@ -518,7 +535,7 @@ class MainWindow(QMainWindow):
         lbl_channel = QLabel("限定频道(可选):")
         lbl_channel.setToolTip("只显示这个频道的搜索结果：可填频道名（如 looter）、@handle、频道主页链接或 UC 开头的频道ID。\n关键词留空则列出频道最新视频；频道内搜索不支持时间过滤器。")
         s.addWidget(lbl_channel, 0, 2)
-        self.ed_channel = QLineEdit("")
+        self.ed_channel = HistoryComboBox(self.input_history, "channel", self, "")
         self.ed_channel.setPlaceholderText("留空=全站；可填频道名 looter / @handle / 频道链接 / UC频道ID")
         self.ed_channel.setToolTip(
             "只显示这个频道的搜索结果：\n"
@@ -902,7 +919,7 @@ class MainWindow(QMainWindow):
         lbar = QHBoxLayout()
         lbar.setContentsMargins(0, 0, 0, 0)
         lbar.setSpacing(6)
-        self.ed_local_search = QLineEdit()
+        self.ed_local_search = HistoryComboBox(self.input_history, "local_search", self)
         self.ed_local_search.setClearButtonEnabled(True)
         self.ed_local_search.setPlaceholderText("搜索本地视频列表：标题 / 频道 / 视频ID / BV号 / 地址 / 状态（多个关键词用空格）")
         self.ed_local_search.setToolTip("输入关键词即时筛选下方本地视频列表（不区分大小写，多个关键词需同时匹配）")
@@ -916,9 +933,10 @@ class MainWindow(QMainWindow):
         btn_local_refresh.clicked.connect(self.refresh_local_videos)
         lbar.addWidget(btn_local_refresh)
         lv.addLayout(lbar)
-        self.tbl_local = QTableWidget(0, 8)
-        self.tbl_local.setHorizontalHeaderLabels(["标题", "频道", "上传状态", "本地文件", "字幕文件", "BV号", "YouTube地址", "本地路径"])
-        make_header_resizable(self.tbl_local, [250, 105, 72, 76, 72, 92, 190, 225])
+        self.tbl_local = QTableWidget(0, 9)
+        self.tbl_local.setHorizontalHeaderLabels(
+            ["标题", "频道", "上传状态", "本地文件", "字幕文件", "BV号", "发布时间", "YouTube地址", "本地路径"])
+        make_header_resizable(self.tbl_local, [250, 105, 72, 76, 72, 92, 155, 190, 225])
         self.tbl_local.setMinimumHeight(130)
         self.tbl_local.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.tbl_local.setSelectionBehavior(QAbstractItemView.SelectRows)
@@ -1006,7 +1024,7 @@ class MainWindow(QMainWindow):
         hsearch.setContentsMargins(0, 0, 0, 0)
         hsearch.setSpacing(6)
         hsearch.addWidget(QLabel("搜索记录:"))
-        self.ed_hist_search = QLineEdit()
+        self.ed_hist_search = HistoryComboBox(self.input_history, "history_search", self)
         self.ed_hist_search.setClearButtonEnabled(True)
         self.ed_hist_search.setPlaceholderText("按标题 / 视频ID / BV号 / 任务ID / 结果列搜索或筛选（多个关键词用空格）")
         self.ed_hist_search.setToolTip("输入关键字即时筛选永久记录；可在右侧选择只按某一列筛选")
@@ -1016,7 +1034,7 @@ class MainWindow(QMainWindow):
         self.cb_hist_field = QComboBox()
         for label, key in [("全部字段", "all"), ("标题", "title"), ("视频ID", "video_id"),
                            ("BV号", "bvid"), ("结果", "status"), ("动作", "action"),
-                           ("详情", "detail"), ("任务ID", "task_id")]:
+                           ("详情", "detail"), ("任务ID", "task_id"), ("发布时间", "scheduled")]:
             self.cb_hist_field.addItem(label, key)
         self.cb_hist_field.currentIndexChanged.connect(self._on_history_filter_changed)
         hsearch.addWidget(self.cb_hist_field)
@@ -1024,9 +1042,10 @@ class MainWindow(QMainWindow):
         self.lbl_hist_count.setStyleSheet("color: #888; font-size: 11px;")
         hsearch.addWidget(self.lbl_hist_count)
         h.addLayout(hsearch)
-        self.tbl_history = QTableWidget(0, 8)
-        self.tbl_history.setHorizontalHeaderLabels(["时间", "动作", "结果", "视频ID", "标题", "本地路径", "BV号", "任务ID"])
-        make_header_resizable(self.tbl_history, [145, 85, 65, 95, 300, 260, 90, 66])
+        self.tbl_history = QTableWidget(0, 9)
+        self.tbl_history.setHorizontalHeaderLabels(
+            ["时间", "动作", "结果", "视频ID", "标题", "本地路径", "BV号", "发布时间", "任务ID"])
+        make_header_resizable(self.tbl_history, [145, 85, 65, 95, 300, 260, 90, 155, 66])
         self.tbl_history.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.tbl_history.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.tbl_history.setSelectionMode(QAbstractItemView.ExtendedSelection)
@@ -1173,6 +1192,8 @@ class MainWindow(QMainWindow):
         self.on_no_proxy_toggled(no_proxy)
         self.ed_keyword.setText(c.get("keyword", "d2r speedrun"))
         self.ed_channel.setText(c.get("channel", ""))
+        self.ed_keyword.commit()
+        self.ed_channel.commit()
         self.sp_count.setValue(int(c.get("count", 20) or 20))
         self.ed_date.setText(c.get("date_filter", ""))
         self.ed_save_dir.setText(c.get("save_dir", ""))
@@ -1227,6 +1248,9 @@ class MainWindow(QMainWindow):
         self.chk_close_to_tray.blockSignals(True)
         self.chk_close_to_tray.setChecked(close_to_tray)
         self.chk_close_to_tray.blockSignals(False)
+        tray_animate = str(c.get("tray_animate", "true")).lower() not in ("0", "false", "no", "off")
+        if getattr(self, "_tray_status", None) is not None:
+            self._tray_status.set_enabled(tray_animate)
 
     def _on_desktop_notify_toggled(self, on):
         """桌面通知开关切换后立即保存配置（下次打开软件恢复）。"""
@@ -1283,6 +1307,9 @@ class MainWindow(QMainWindow):
             "desktop_notify": "true" if self.chk_desktop_notify.isChecked() else "false",
             "auto_shutdown": "true" if self.chk_auto_shutdown.isChecked() else "false",
             "close_to_tray": "true" if self.chk_close_to_tray.isChecked() else "false",
+            "tray_animate": "true" if (
+                getattr(self, "_tray_status", None) is None
+                or self._tray_status.is_enabled()) else "false",
             "last_task_id": str(getattr(self, "_last_task_id", 0)),
         }
         self.cfg_store.save(cfg)
@@ -1300,6 +1327,12 @@ class MainWindow(QMainWindow):
     def _on_palette_changed(self):
         try:
             self._refresh_search_theme_colors()
+        except Exception:
+            pass
+        try:
+            self._publish_color_state.clear()
+            self._local_publish_state.clear()
+            self._refresh_publish_columns()
         except Exception:
             pass
 
@@ -1469,6 +1502,9 @@ class MainWindow(QMainWindow):
         self._save_search_results()
         try:
             self._shutdown_tick.stop()
+            self._history_sched_timer.stop()
+            if getattr(self, "_tray_status", None) is not None:
+                self._tray_status.stop()
         except Exception:
             pass
         try:
@@ -1493,7 +1529,27 @@ class MainWindow(QMainWindow):
                 _t.close()
         except Exception:
             pass
+        try:
+            self._write_log_file("[%s] 程序退出" % datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+        except Exception:
+            pass
         super().closeEvent(event)
+        try:
+            QApplication.instance().quit()
+        except Exception:
+            pass
+        # PyInstaller onefile + PySide6 偶发窗口已销毁但进程卡在解释器/Qt 清理阶段，
+        # 导致 exe 文件句柄一直被占用（再次打包无法覆盖、单实例误判仍在运行）。
+        # 数据与配置均已落盘，启动独立看门狗：2 秒内未正常退出则强制结束进程。
+        if getattr(sys, "frozen", False):
+            try:
+                import threading
+                def _hard_exit_watchdog():
+                    time.sleep(2.0)
+                    os._exit(0)
+                threading.Thread(target=_hard_exit_watchdog, daemon=True).start()
+            except Exception:
+                pass
 
     # ==================== 视频状态标记 ====================
     def _load_video_status(self):
@@ -1746,8 +1802,10 @@ class MainWindow(QMainWindow):
 
     # ==================== 系统桌面通知（不遮挡主窗口） ====================
     def _init_tray(self):
-        """创建托盘图标，用于 Windows 桌面通知（下载/上传成功或失败时弹出系统提示）。"""
+        """创建托盘图标：动态任务状态（箭头/进度/勾叉）、右键菜单与桌面通知兜底。"""
         self._tray_icon = None
+        self._tray_status = None
+        self._tray_status_action = None
         try:
             if not QSystemTrayIcon.isSystemTrayAvailable():
                 return
@@ -1758,6 +1816,9 @@ class MainWindow(QMainWindow):
             tray = QSystemTrayIcon(icon, self)
             tray.setToolTip(APP_TITLE)
             menu = QMenu(self)
+            act_status = menu.addAction("状态：空闲（无进行中任务）")
+            act_status.triggered.connect(self._on_tray_status_clicked)
+            menu.addSeparator()
             act_show = menu.addAction("显示主窗口")
             act_show.triggered.connect(self._show_from_tray)
             menu.addSeparator()
@@ -1772,8 +1833,32 @@ class MainWindow(QMainWindow):
             tray.activated.connect(self._on_tray_activated)
             tray.show()
             self._tray_icon = tray
+            self._tray_status_action = act_status
+            try:
+                on = str((self.cfg or {}).get("tray_animate", "true")).lower() not in (
+                    "0", "false", "no", "off")
+            except Exception:
+                on = True
+            self._tray_status = TrayStatusController(
+                tray, icon, base_title=APP_TITLE,
+                menu_action=act_status, enabled=on, parent=self)
         except Exception:
             self._tray_icon = None
+            self._tray_status = None
+            self._tray_status_action = None
+
+    def _on_tray_status_clicked(self):
+        """点击托盘菜单状态行：跳到当前活跃任务所在标签页。"""
+        st = getattr(self, "_tray_status", None)
+        if st is not None:
+            mode = st.current_mode()
+            if mode in ("down", "both", "partial", "error"):
+                self._show_tab_from_tray(0)
+                return
+            if mode in ("up", "success"):
+                self._show_tab_from_tray(1)
+                return
+        self._show_from_tray()
 
     def _show_from_tray(self):
         self.showNormal()
@@ -2298,8 +2383,8 @@ class MainWindow(QMainWindow):
 
     def do_search(self):
         self.begin_log_group("搜索 YouTube 视频")
-        keyword = self.ed_keyword.text().strip()
-        channel = self.ed_channel.text().strip()
+        keyword = self.ed_keyword.commit().strip()
+        channel = self.ed_channel.commit().strip()
         if not keyword and not channel:
             self.notify("请输入搜索关键词 / 粘贴 YouTube 视频地址，或填写限定频道", "warn")
             return
@@ -2483,7 +2568,7 @@ class MainWindow(QMainWindow):
         w.progress.connect(self.on_download_progress)
         w.item_done.connect(self.on_item_downloaded)
         w.item_failed.connect(self.on_item_download_failed)
-        w.failed.connect(self.on_worker_failed)
+        w.failed.connect(self._on_download_worker_failed)
         w.done.connect(lambda r: self.on_download_all_done(r))
         w.queue_changed.connect(self._on_download_queue_changed)
         self._download_fail_count = 0
@@ -2495,6 +2580,23 @@ class MainWindow(QMainWindow):
 
     def _on_download_queue_changed(self, queue):
         self._set_download_queue(queue)
+        st = getattr(self, "_tray_status", None)
+        if st is None:
+            return
+        active = next((q for q in (queue or []) if q.get("state") == "下载中"), None)
+        if active is None:
+            st.clear_download()
+        else:
+            total = len(queue or [])
+            seq = "%d/%d" % (active.get("seq", 0), total) if total else ""
+            st.set_download(active.get("title") or active.get("id") or "视频",
+                            active.get("progress"), seq=seq, detail=active.get("detail", ""))
+
+    def _on_download_worker_failed(self, msg):
+        st = getattr(self, "_tray_status", None)
+        if st is not None:
+            st.mark_error("下载失败", detail=msg)
+        self.on_worker_failed(msg)
 
     def _download_queue_path(self):
         return os.path.join(data_dir(), "download_queue.json")
@@ -2671,6 +2773,14 @@ class MainWindow(QMainWindow):
         self._set_download_queue(self._download_queue)
         failed = getattr(self, "_download_fail_count", 0)
         total = getattr(self, "_download_batch_total", 0)
+        st = getattr(self, "_tray_status", None)
+        if st is not None:
+            if not failed:
+                st.mark_success("下载完成：成功 %d 个" % len(results))
+            elif not results:
+                st.mark_error("下载失败：%d 个" % failed)
+            else:
+                st.mark_partial("下载结束：成功 %d，失败 %d" % (len(results), failed))
         if failed:
             self.lbl_download.setText("结束：成功 %d，失败 %d" % (len(results), failed))
             self._refresh_history()
@@ -2890,7 +3000,8 @@ class MainWindow(QMainWindow):
                 entries.append({
                     "title": os.path.splitext(name)[0], "channel": "（本地文件，无下载记录）",
                     "url": "", "video_id": "", "local_path": full, "downloaded": True,
-                    "uploaded": False, "bvid": "", "local_exists": True,
+                    "uploaded": False, "bvid": "", "publish_time": 0,
+                    "publish_source": "", "local_exists": True,
                 })
         self._local_entries = entries
         self._render_local_table()
@@ -2902,6 +3013,7 @@ class MainWindow(QMainWindow):
             "已上传" if e.get("uploaded") else "未上传",
             "存在" if e.get("local_exists") else "已本地删除",
             "有字幕" if e.get("subtitle_exists") else "无字幕",
+            HistoryStore.format_scheduled_time(e.get("publish_time") or 0),
         ]
         hay = " ".join(str(x or "") for x in fields).lower()
         return all(t in hay for t in tokens)
@@ -2919,6 +3031,7 @@ class MainWindow(QMainWindow):
         entries = [e for e in all_entries
                    if not tokens or self._match_local_entry(e, tokens)]
         self._local_visible = entries
+        self._local_publish_state = {}
         self.tbl_local.setRowCount(0)
         self.tbl_local.setRowCount(len(entries))
         for i, e in enumerate(entries):
@@ -2965,12 +3078,18 @@ class MainWindow(QMainWindow):
             # BV号
             self.tbl_local.setItem(i, 5, make_cell(bvid or "—",
                 ("B站稿件 BV号：%s" % bvid) if bvid else "尚未上传到 B站，还没有 BV号"))
+            # 发布时间（定时=计划时间，实时=投稿/B站实际发布时间；未到红字、已到绿字）
+            pub_ts = int(e.get("publish_time") or 0)
+            self._local_publish_state[i] = None if not pub_ts else (pub_ts <= time.time())
+            self.tbl_local.setItem(i, 6, self._publish_time_cell(
+                pub_ts, bvid=bvid, uploaded=uploaded,
+                source=e.get("publish_source", "")))
             # YouTube地址
             url = (e.get("url", "") or "").strip()
-            self.tbl_local.setItem(i, 6, make_cell(url or "—",
+            self.tbl_local.setItem(i, 7, make_cell(url or "—",
                 ("原始 YouTube 地址（双击行可填入投稿表单）：\n%s" % url) if url else "无记录（这个条目没有关联的 YouTube 地址）"))
             # 本地路径
-            self.tbl_local.setItem(i, 7, make_cell(path or "—",
+            self.tbl_local.setItem(i, 8, make_cell(path or "—",
                 ("本地路径：\n%s" % path) if path else "无本地路径"))
 
     def _local_entry_at_row(self, row):
@@ -3201,6 +3320,9 @@ class MainWindow(QMainWindow):
         w.log.connect(self.log)
         w.done.connect(lambda res, entry=e: self.on_subtitle_reupload_done(res, entry))
         w.failed.connect(self.on_subtitle_worker_failed)
+        st = getattr(self, "_tray_status", None)
+        if st is not None:
+            st.set_upload(e.get("title") or bvid or "字幕", None, stage="上传字幕")
         self.workers.append(w)
         w.start()
 
@@ -3208,7 +3330,11 @@ class MainWindow(QMainWindow):
         ok = bool(res.get("ok"))
         msg = res.get("msg", "")
         bvid = res.get("bvid") or e.get("bvid", "")
+        title = e.get("title") or bvid or "字幕"
+        st = getattr(self, "_tray_status", None)
         if res.get("pending"):
+            if st is not None:
+                st.clear_upload()
             # 稿件还在审核中/等待定时发布：加入待补传队列，结束后自动重试
             srt = res.get("path") or ""
             existing = self._find_pending_task(bvid, srt)
@@ -3240,10 +3366,18 @@ class MainWindow(QMainWindow):
         self._refresh_history()
         self.log(("补传字幕成功: " if ok else "补传字幕失败: ") + msg)
         self.notify(("补传字幕成功: " if ok else "补传字幕失败: ") + msg, "success" if ok else "error")
+        if st is not None:
+            if ok:
+                st.mark_success("字幕上传成功：《%s》" % title, detail=bvid)
+            else:
+                st.mark_error("字幕上传失败：《%s》" % title, detail=msg)
 
     def on_subtitle_worker_failed(self, msg):
         self.log("补传字幕异常: " + msg)
         self.notify("补传字幕失败: " + msg, "error")
+        st = getattr(self, "_tray_status", None)
+        if st is not None:
+            st.mark_error("字幕上传失败", detail=msg)
 
     # ==================== 待稿件审核通过后自动补传字幕 ====================
     def _pending_file(self):
@@ -3353,13 +3487,17 @@ class MainWindow(QMainWindow):
                  % (bvid, os.path.basename(srt), task["lan_doc"]))
         return task
 
-    def _resolve_pending_history(self, task, status, detail):
-        """待补传任务结束（成功/完成/失败）时：优先原地更新原「等待」记录，找不到才新增。"""
+    def _resolve_pending_history(self, task, status, detail, dtime=0):
+        """待补传任务结束（成功/完成/失败）时：优先原地更新原「等待」记录，找不到才新增。
+
+        dtime 为查询稿件状态拿到的 B站实际定时时间戳，写入 meta 供永久记录定时列使用。
+        """
         hid = task.get("history_id")
         ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        meta = {"dtime_effective": int(dtime)} if dtime else None
         if hid:
             try:
-                if self.history.update_record(hid, status=status, detail=detail, ts=ts):
+                if self.history.update_record(hid, status=status, detail=detail, ts=ts, meta=meta):
                     return True
             except Exception as e:
                 self.log("更新待补传字幕记录失败（改为新增记录）: %s" % e, "warn")
@@ -3367,7 +3505,8 @@ class MainWindow(QMainWindow):
         self.history.add("上传字幕/B站", status, task.get("video_id", ""), title,
                          task.get("url", ""), task.get("local_path", ""),
                          bvid=task.get("bvid", ""), detail=detail,
-                         channel=task.get("channel", ""), task_id=task.get("task_id", ""))
+                         channel=task.get("channel", ""),
+                         meta=meta or "", task_id=task.get("task_id", ""))
         return False
 
     def _update_pending_wait_detail(self, task, detail):
@@ -3425,7 +3564,8 @@ class MainWindow(QMainWindow):
                 self._remove_pending_task(cur)
                 status = "完成" if res.get("scheduled") else "成功"
                 detail = res.get("msg", "")
-                self._resolve_pending_history(cur, status, detail)
+                self._resolve_pending_history(cur, status, detail,
+                                              dtime=res.get("dtime") or 0)
                 self.log("自动补传字幕%s: 《%s》 BV %s %s" % (
                     "完成（等待定时开放浏览）" if res.get("scheduled") else "成功",
                     title[:30], bvid, detail))
@@ -3604,10 +3744,17 @@ class MainWindow(QMainWindow):
     def on_upload_progress(self, pct, txt):
         self.prog_upload.setValue(max(0, pct))
         self.lbl_upload.setText(txt)
+        st = getattr(self, "_tray_status", None)
+        if st is not None:
+            st.set_upload(self._upload_title or "视频", pct, stage="上传视频")
 
     def on_publish_progress(self, pct, txt):
         self.prog_publish.setValue(max(0, pct))
         self.lbl_publish.setText(txt)
+        st = getattr(self, "_tray_status", None)
+        if st is not None:
+            st.set_upload(self._upload_title or "视频", None,
+                          stage=str(txt or "投稿处理").replace("...", "").strip())
 
     def on_upload_done(self, result, data):
         self.btn_upload.setEnabled(True)
@@ -3617,10 +3764,23 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
         title = (getattr(self, "_upload_title", "") or self.ed_title.text().strip() or "视频")
+        st = getattr(self, "_tray_status", None)
+        if st is not None:
+            st.mark_success("上传成功：《%s》" % title,
+                            detail=("BV号: %s" % bvid) if bvid else "")
         task_id = result.get("task_id") or data.get("task_id", "")
-        self.history.add("上传/B站", "成功", data.get("id", ""), title,
-                         data.get("url", ""), data["path"], bvid=bvid, detail="投稿成功",
-                         channel=data.get("channel", ""), task_id=task_id)
+        up_meta = dict(getattr(self, "_upload_meta", {}) or {})
+        if "_dtime_effective" in result:
+            # B站实际生效的定时时间（超出 2小时~15天 会改成立即发布=0）
+            up_meta["dtime_effective"] = int(result.get("_dtime_effective") or 0)
+        sched_txt = HistoryStore.format_scheduled_time(up_meta.get("dtime_effective") or 0)
+        detail = "投稿成功（定时发布时间 %s）" % sched_txt if sched_txt else "投稿成功"
+        rec_id = self.history.add("上传/B站", "成功", data.get("id", ""), title,
+                                  data.get("url", ""), data["path"], bvid=bvid, detail=detail,
+                                  channel=data.get("channel", ""), meta=up_meta, task_id=task_id)
+        # 实时发布：投稿接口不返回发布时间，后台查 B站 pubdate 校准「发布时间」列
+        if bvid and not (up_meta.get("dtime_effective") or 0):
+            self._start_publish_time_calibrate(rec_id, bvid)
         # 可选字幕步骤的结果（失败不影响视频投稿成功）
         sub = result.get("_subtitle") or {}
         sub_note = ""
@@ -3660,11 +3820,47 @@ class MainWindow(QMainWindow):
         self._refresh_history()
         self.refresh_local_videos()
         self._load_video_status()
-        self.log("投稿成功！BV号: %s" % (bvid or "见 B站创作中心"))
+        self.log("投稿成功！BV号: %s%s" % (
+            bvid or "见 B站创作中心",
+            ("；定时发布时间 %s" % sched_txt) if sched_txt else ""))
         self.notify("发布成功！视频已提交到 B站，BV号: %s（审核通过后将公开可见）%s" % (bvid or "-", sub_note))
         self.desktop_notify("上传成功", "《%s》\nBV号: %s%s" % (
             title or "视频", bvid or "见 B站创作中心",
             ("\n字幕：" + sub_note.lstrip("；")) if sub_note else ""), "success")
+
+    def _start_publish_time_calibrate(self, rec_id, bvid):
+        """实时发布后异步查询 B站真实发布时间 pubdate，回填到该投稿记录的 meta。"""
+        cookie = self.ed_cookie.text().strip()
+        if not rec_id or not bvid or not cookie:
+            return
+        w = PublishTimeWorker(bvid, cookie, self.cb_line.currentText())
+        w.done.connect(lambda r, rid=rec_id: self._on_publish_time_calibrated(
+            rid, r.get("bvid") or "", int(r.get("pubdate") or 0)))
+        self.workers.append(w)
+        w.start()
+
+    def _on_publish_time_calibrated(self, rec_id, bvid, pubdate):
+        """用 B站公开接口返回的 pubdate 校准投稿记录的发布时间（失败则保留本地投稿时间兜底）。"""
+        if not rec_id or not pubdate:
+            return
+        cur_meta = ""
+        for r in self.history.query_with_id(limit=100000):
+            if r[0] == rec_id:
+                cur_meta = r[11] if len(r) > 11 else ""
+                break
+        try:
+            d = json.loads(cur_meta) if isinstance(cur_meta, str) and cur_meta else {}
+            if not isinstance(d, dict):
+                d = {}
+        except Exception:
+            d = {}
+        if int(d.get("pubdate") or 0) == int(pubdate):
+            return
+        d["pubdate"] = int(pubdate)
+        if self.history.update_record(rec_id, meta=d):
+            self.log("已校准稿件 %s 的 B站实际发布时间: %s" % (
+                bvid, HistoryStore.format_scheduled_time(pubdate)))
+            self._refresh_history()
 
     def on_upload_failed(self, msg):
         self.btn_upload.setEnabled(True)
@@ -3688,6 +3884,9 @@ class MainWindow(QMainWindow):
         self.log("上传/发布失败: " + msg)
         self.notify("上传失败: 《%s》 %s" % (title, msg), "error")
         self.desktop_notify("上传失败", "《%s》\n%s" % (title, str(msg)[:300]), "error")
+        st = getattr(self, "_tray_status", None)
+        if st is not None:
+            st.mark_error("上传失败：《%s》" % title, detail=msg)
 
     # ==================== 标签页3 逻辑 ====================
     def _on_history_filter_changed(self, *args):
@@ -3695,6 +3894,8 @@ class MainWindow(QMainWindow):
             self._render_history()
 
     def _history_matches(self, values, key, tokens):
+        bvid = (values[7] if len(values) > 7 else "") or ""
+        pub_txt = HistoryStore.format_scheduled_time(self._publish_time(values)) if bvid else ""
         mapping = {
             "title": values[4] or "",
             "video_id": values[3] or "",
@@ -3703,13 +3904,16 @@ class MainWindow(QMainWindow):
             "action": values[1] or "",
             "detail": values[8] if len(values) > 8 else "",
             "task_id": values[11] if len(values) > 11 else "",
+            "scheduled": pub_txt,
         }
         if key in mapping:
             hay = str(mapping[key]).lower()
         else:
-            # 全部字段：时间/动作/结果/视频ID/标题/链接/本地路径/BV号/详情/频道/任务ID
+            # 全部字段：时间/动作/结果/视频ID/标题/链接/本地路径/BV号/详情/频道/任务ID/发布时间
             hay = " ".join(str(values[i] or "") for i in (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11)
                            if i < len(values)).lower()
+            if pub_txt:
+                hay += " " + pub_txt
         return all(t in hay for t in tokens)
 
     def _refresh_history(self):
@@ -3720,8 +3924,13 @@ class MainWindow(QMainWindow):
             self.refresh_local_videos()
         self._refresh_search_status_cells()
 
+    def _build_bvid_dtime_map(self, rows):
+        """同 BV 号跨记录兜底：从字幕补传等记录中提取 B站实际定时时间，供旧投稿记录复用。"""
+        return HistoryStore.dtime_map([r[1:] for r in rows if r])
+
     def _render_history(self):
         rows = getattr(self, "_history_rows", [])
+        self._bvid_dtime_map = self._build_bvid_dtime_map(rows)
         q = self.ed_hist_search.text().strip().lower() if hasattr(self, "ed_hist_search") else ""
         tokens = q.split()
         key = self.cb_hist_field.currentData() if hasattr(self, "cb_hist_field") else "all"
@@ -3734,13 +3943,14 @@ class MainWindow(QMainWindow):
         self.tbl_history.setRowCount(0)
         self.tbl_history.setRowCount(len(rows))
         self._history_ids = []
+        self._publish_color_state = {}
         for i, row in enumerate(rows):
             rec_id = row[0]
-            values = row[1:]   # id 之后：ts,action,status,video_id,title,url,local_path,bvid,detail
+            values = row[1:]   # id 之后：ts,action,status,video_id,title,url,local_path,bvid,detail,channel,meta,task_id
             self._history_ids.append(rec_id)
-            # 表格显示 8 列：时间,动作,结果,视频ID,标题,本地路径,BV号,任务ID
+            # 表格显示 9 列：时间,动作,结果,视频ID,标题,本地路径,BV号,发布时间,任务ID
             task_id = values[11] if len(values) > 11 else ""
-            display = [values[0], values[1], values[2], values[3], values[4], values[6], values[7], task_id]
+            display = [values[0], values[1], values[2], values[3], values[4], values[6], values[7], "", task_id]
             detail = values[8] if len(values) > 8 else ""
             tips = [
                 "记录时间：%s" % (values[0] or ""),
@@ -3750,10 +3960,15 @@ class MainWindow(QMainWindow):
                 ("标题：\n%s" % values[4]) if values[4] else "无标题",
                 ("本地路径：\n%s" % values[6]) if values[6] else "无本地路径",
                 ("B站稿件 BV号：%s" % values[7]) if values[7] else "无 BV号",
+                "",   # 第 8 列由 _publish_cell() 自带 tooltip
                 ("批次任务ID：#%s（同一次下载队列/同一上传任务共用，重跑为新ID）" % task_id)
                 if task_id else "无任务ID（旧版本记录）",
             ]
+            self._publish_color_state[rec_id] = self._publish_state(values)
             for j, val in enumerate(display):
+                if j == 7:
+                    self.tbl_history.setItem(i, j, self._publish_cell(values))
+                    continue
                 color = None
                 if j == 2:
                     if val in ("成功", "完成"):
@@ -3763,6 +3978,114 @@ class MainWindow(QMainWindow):
                     else:
                         color = QColor("red")
                 self.tbl_history.setItem(i, j, make_cell(val, tips[j], color))
+
+    def _publish_time(self, values):
+        """从永久记录行（去掉 id）取发布时间戳；无 BV 号返回 0。
+
+        定时发布取计划发布时间（B站实际生效 dtime），实时发布取 B站实际 pubdate
+        或本地投稿成功时间；同 BV 号跨记录可兜底定时时间。
+        """
+        bvid = (values[7] if len(values) > 7 else "") or ""
+        if not bvid:
+            return 0
+        meta = values[10] if len(values) > 10 else ""
+        detail = values[8] if len(values) > 8 else ""
+        ts = HistoryStore.publish_time(
+            meta, detail,
+            values[0] if len(values) > 0 else "",
+            values[1] if len(values) > 1 else "",
+            values[2] if len(values) > 2 else "")
+        if ts:
+            return ts
+        # 旧记录投稿条目往往只有「投稿成功」，同 BV 号的字幕补传记录里带有实际定时时间
+        return (getattr(self, "_bvid_dtime_map", None) or {}).get(bvid, 0)
+
+    def _publish_source(self, values):
+        """返回发布时间的来源说明（用于单元格 tooltip）。"""
+        bvid = (values[7] if len(values) > 7 else "") or ""
+        meta = values[10] if len(values) > 10 else ""
+        ts, src = HistoryStore.publish_source(
+            meta, values[8] if len(values) > 8 else "",
+            values[0] if len(values) > 0 else "",
+            values[1] if len(values) > 1 else "",
+            values[2] if len(values) > 2 else "")
+        if src:
+            return src
+        if (getattr(self, "_bvid_dtime_map", None) or {}).get(bvid):
+            return "定时计划发布时间"
+        return ""
+
+    def _publish_state(self, values):
+        """返回发布时间是否已到（True/False）；无有效发布时间返回 None。"""
+        ts = self._publish_time(values)
+        return None if not ts else (ts <= time.time())
+
+    def _publish_time_cell(self, ts, bvid="", uploaded=True, source=""):
+        """构造「发布时间」单元格：未到时间红字，已到/已过绿字；无时间灰色「—」。"""
+        text = HistoryStore.format_scheduled_time(ts)
+        if not text:
+            if uploaded:
+                tip = ("已获取 BV 号，但尚未拿到发布时间（稿件审核通过后会自动校准）"
+                       if bvid else "无 BV 号（未投稿成功），不显示发布时间")
+            else:
+                tip = "尚未上传到 B站，没有发布时间"
+            return make_cell("—", tip, QColor("#888888"))
+        dark = self._is_dark_theme()
+        if ts > time.time():
+            color = QColor("#E05A5A" if dark else "#C0392B")
+            state_txt = "未到计划发布时间（红字）"
+        else:
+            color = QColor("#3DBE7A" if dark else "#1E7B45")
+            state_txt = "已到或已过发布时间（绿字）"
+        src_txt = ("\n来源：%s" % source) if source else ""
+        tip = "发布时间：%s%s\n%s（按本机当前时间对比；实际发布以 B站 为准）" % (
+            text, src_txt, state_txt)
+        return make_cell(text, tip, color)
+
+    def _publish_cell(self, values):
+        """永久记录的「发布时间」单元格（含来源说明）。"""
+        return self._publish_time_cell(
+            self._publish_time(values),
+            bvid=(values[7] if len(values) > 7 else "") or "",
+            uploaded=True, source=self._publish_source(values))
+
+    def _refresh_publish_columns(self):
+        """每 30 秒只重绘状态发生变化的「发布时间」单元格（永久记录 + 本地视频列表）。"""
+        now = time.time()
+        if hasattr(self, "tbl_history"):
+            rows = getattr(self, "_history_view_rows", [])
+            for i, row in enumerate(rows):
+                if i >= self.tbl_history.rowCount():
+                    break
+                values = row[1:]
+                ts = self._publish_time(values)
+                if not ts:
+                    continue
+                state = ts <= now
+                if self._publish_color_state.get(row[0]) == state:
+                    continue
+                self._publish_color_state[row[0]] = state
+                self.tbl_history.setItem(i, 7, self._publish_cell(values))
+        if hasattr(self, "tbl_local"):
+            entries = getattr(self, "_local_visible", [])
+            states = getattr(self, "_local_publish_state", {})
+            for i, e in enumerate(entries):
+                if i >= self.tbl_local.rowCount():
+                    break
+                ts = int(e.get("publish_time") or 0)
+                if not ts:
+                    continue
+                state = ts <= now
+                if states.get(i) == state:
+                    continue
+                states[i] = state
+                self.tbl_local.setItem(i, 6, self._publish_time_cell(
+                    ts, bvid=e.get("bvid", ""), uploaded=bool(e.get("uploaded")),
+                    source=e.get("publish_source", "")))
+            self._local_publish_state = states
+
+    # 兼容旧调用名
+    _refresh_scheduled_column = _refresh_publish_columns
 
     # ---- 永久记录右键：失败任务重新下载 / 重新上传（区分视频与字幕） ----
     def _history_row_dict(self, row):
